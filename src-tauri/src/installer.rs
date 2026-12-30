@@ -137,17 +137,15 @@ pub async fn apply_plugin_action(
     target_version: Option<&str>,
     operation_id: &str,
 ) -> Result<PluginOperationResult> {
-    let progress = OperationProgressReporter::new(
-        app.clone(),
-        operation_id,
-        Some(plugin_id.to_string()),
-    );
+    let progress =
+        OperationProgressReporter::new(app.clone(), operation_id, Some(plugin_id.to_string()));
     progress.update(Some(1), "Preparing plugin operation", None);
     if action == "uninstall" || action == "force-uninstall" {
         return uninstall_plugin(plugin_id, action, &progress).await;
     }
 
-    let resolved = catalog::resolve_plugin(plugin_id, target_version, Some(&progress), (2, 10)).await?;
+    let resolved =
+        catalog::resolve_plugin(plugin_id, target_version, Some(&progress), (2, 10)).await?;
     progress.update(Some(10), "Preparing package", None);
     ensure_supported_package(&resolved.package)?;
     ensure_hosts_closed(&resolved.package.host_processes)?;
@@ -210,7 +208,10 @@ pub async fn apply_plugin_action(
             progress.update(
                 Some((78.0 + 7.0 * fraction).round() as u8),
                 "Validating plugin bundles",
-                Some(format!("{} of {total_bundles} bundles validated", index + 1)),
+                Some(format!(
+                    "{} of {total_bundles} bundles validated",
+                    index + 1
+                )),
             );
         }
         staged
@@ -234,7 +235,10 @@ pub async fn apply_plugin_action(
     progress.update(
         Some(88),
         "Installing plugin bundles",
-        Some(format!("Installing {} bundle(s); administrator approval may be required", bundle_names.len())),
+        Some(format!(
+            "Installing {} bundle(s); administrator approval may be required",
+            bundle_names.len()
+        )),
     );
     privileged_install_bundle_set(
         &stage_root,
@@ -316,7 +320,10 @@ async fn uninstall_plugin(
         progress.update(
             Some(78),
             "Removing installed bundles",
-            Some(format!("Removing {} bundle(s); waiting for system permission if needed", bundle_names.len())),
+            Some(format!(
+                "Removing {} bundle(s); waiting for system permission if needed",
+                bundle_names.len()
+            )),
         );
         privileged_uninstall_bundle_set(&install_root, &bundle_names)?;
     }
@@ -2617,15 +2624,15 @@ mod tests {
         ];
         fs::create_dir(temp.path().join("Hyogen.ofx.bundle")).unwrap();
         let error = find_bundle_roots(temp.path(), &expected).unwrap_err();
-        assert!(error.to_string().contains(
-            "expected: [\"Hyogen.ofx.bundle\", \"HyogenModules.ofx.bundle\"]"
-        ));
+        assert!(error
+            .to_string()
+            .contains("expected: [\"Hyogen.ofx.bundle\", \"HyogenModules.ofx.bundle\"]"));
         assert!(error.to_string().contains("found: [\"Hyogen.ofx.bundle\"]"));
         fs::create_dir(temp.path().join("Other.ofx.bundle")).unwrap();
         let error = find_bundle_roots(temp.path(), &expected).unwrap_err();
-        assert!(error.to_string().contains(
-            "found: [\"Hyogen.ofx.bundle\", \"Other.ofx.bundle\"]"
-        ));
+        assert!(error
+            .to_string()
+            .contains("found: [\"Hyogen.ofx.bundle\", \"Other.ofx.bundle\"]"));
     }
 
     #[cfg(windows)]

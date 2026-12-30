@@ -15,9 +15,15 @@ const state = {
   activeOperation: null,
   invitation: loadInvitationMetadata(),
   invitationStatusRequest: null,
-  access: { deviceId: "", products: [] }
+  access: { deviceId: "", products: [] },
+  seatPreviewDevices: [
+    { id: "preview-workstation", name: "Current workstation", status: "active", current: true },
+    { id: "preview-edit-suite", name: "Edit suite PC", status: "active", current: false },
+    { id: "preview-travel-laptop", name: "Travel laptop", status: "device_revoked", current: false }
+  ]
 };
 const activatedDevelopmentProducts = new Set();
+let deviceNameValue = "";
 
 const elements = {
   version: document.querySelector("#manager-version"),
@@ -25,7 +31,6 @@ const elements = {
   platformIcon: document.querySelector("#manager-platform-icon"),
   managerIdentity: document.querySelector("#manager-identity"),
   catalogSource: document.querySelector("#catalog-source"),
-  updaterStatus: document.querySelector("#updater-status"),
   betaToggle: document.querySelector("#beta-releases-toggle"),
   developmentToggle: document.querySelector("#development-builds-toggle"),
   invitationAccessState: document.querySelector("#invitation-access-state"),
@@ -86,8 +91,15 @@ const elements = {
   accessDialogClose: document.querySelector("#manage-access-close"),
   refreshButton: document.querySelector("#refresh-button"),
   updateButton: document.querySelector("#check-updates-button"),
+  deviceNameInput: document.querySelector("#device-name-input"),
+  saveDeviceNameButton: document.querySelector("#save-device-name-button"),
+  deviceNameDisplay: document.querySelector("#device-name-display"),
+  editDeviceNameButton: document.querySelector("#edit-device-name-button"),
+  deviceNameForm: document.querySelector("#device-name-form"),
+  cancelDeviceNameButton: document.querySelector("#cancel-device-name-button"),
   supportButton: document.querySelector("#support-button"),
   pluginList: document.querySelector("#plugin-list"),
+  pluginSearch: document.querySelector("#plugin-search"),
   activityProgress: document.querySelector("#activity-progress"),
   activityLog: document.querySelector("#activity-log"),
   alertBanner: document.querySelector("#alert-banner"),
@@ -524,6 +536,10 @@ function parseUiError(error, fallbackSummary = "The operation failed.") {
 function activityErrorSummary(parsed) {
   const reference = parsed.details?.match(/share reference ([^.]+) with support\./i)?.[1]?.trim();
   if (reference) return `${parsed.summary} [${reference}]`;
+  const details = typeof parsed.details === "string" ? parsed.details.replace(/\s+/g, " ").trim() : "";
+  if (details && details !== parsed.summary) {
+    return `${parsed.summary} (${details.slice(0, 180)})`;
+  }
   return parsed.summary;
 }
 
@@ -758,6 +774,7 @@ function statusClass(status) {
 }
 
 function actionLabel(plugin) {
+  if (isSeatPreviewPlugin(plugin)) return "Preview only";
   if (!plugin.installed) return "Install";
   if (plugin.channelSwitchMode === "stable_update_available") return "Update to stable";
   if (plugin.channelSwitchMode === "return_to_stable") return "Install stable";
@@ -860,23 +877,9 @@ function cardToneClass(plugin) {
 }
 
 function primaryActionClass(label) {
-  if (label === "Install") return "primary plugin-primary-action plugin-install-action";
+  if (label === "Install" || label === "Install stable") return "primary plugin-primary-action plugin-install-action";
   if (label === "Update") return "primary plugin-primary-action plugin-update-action";
   return label === "Reinstall" ? "plugin-secondary-action" : "primary plugin-primary-action";
-}
-
-function actionHelperText(plugin, primaryLabel) {
-  if (plugin.catalogBehindInstalled) {
-    if (state.dashboard?.catalogSource === "local-dev") {
-      return `The local dev catalog currently lists ${plugin.latestVersion}, but the detected installed version (${plugin.installedVersion}) is newer. Update the local dev manifest or switch back to the remote feed if this looks wrong.`;
-    }
-    return `The catalog currently lists ${plugin.latestVersion}, but the detected installed version (${plugin.installedVersion}) is newer. Refresh the catalog if this looks wrong.`;
-  }
-  if (primaryLabel === "Update to stable") return "Install the newly released stable version.";
-  if (primaryLabel === "Install stable") return "Leave beta and install the latest stable release.";
-  if (primaryLabel === "Update") return "Install the latest release.";
-  if (primaryLabel === "Reinstall") return "Reinstall the current version.";
-  return "";
 }
 
 function pluginOperationMarkup(plugin) {
@@ -949,30 +952,33 @@ function uninstallConfirmationMessage(plugin) {
 }
 
 function renderMaintenanceDrawer(plugin) {
-  if (!plugin.installed) return null;
+  const hasOlderVersions = (plugin.availableVersions?.length ?? 0) > 1;
+  if (!plugin.installed && !hasOlderVersions) return null;
 
   const wrapper = document.createElement("details");
   wrapper.className = "maintenance-drawer";
   wrapper.innerHTML = `
     <summary class="maintenance-toggle">
       <div class="maintenance-copy">
-        <p class="eyebrow">Maintenance</p>
-        <p class="maintenance-title">Uninstall plugin</p>
+        <p class="maintenance-title">Maintenance</p>
       </div>
       <span class="maintenance-icon" aria-hidden="true"></span>
     </summary>
     <div class="maintenance-tools">
-      <button class="danger-button" data-plugin-id="${plugin.pluginId}" data-action="${plugin.managedInstall ? "uninstall" : "force-uninstall"}">${uninstallButtonLabel(plugin)}</button>
+      ${plugin.installed ? `<button class="danger-button" data-uninstall data-plugin-id="${plugin.pluginId}" data-action="${plugin.managedInstall ? "uninstall" : "force-uninstall"}">${uninstallButtonLabel(plugin)}</button>` : ""}
       ${
-        plugin.managedInstall
+        !plugin.installed || plugin.managedInstall
           ? ""
           : '<p class="maintenance-note">Use this only if you want the manager to remove a detected install it did not create.</p>'
       }
     </div>
   `;
 
-  const button = wrapper.querySelector("button");
-  button.addEventListener("click", async () => {
+  if (hasOlderVersions) {
+    wrapper.querySelector(".maintenance-tools").prepend(renderVersionTools(plugin));
+  }
+  const button = wrapper.querySelector("[data-uninstall]");
+  button?.addEventListener("click", async () => {
     const confirmed = window.confirm(uninstallConfirmationMessage(plugin));
     if (!confirmed) return;
     await applyPluginAction(plugin.pluginId, plugin.managedInstall ? "uninstall" : "force-uninstall");
@@ -1019,20 +1025,8 @@ function diagnosticsAvailable(plugin) {
 }
 
 function pluginNameMarkup(plugin) {
-  const developmentBuild = plugin.releaseChannel === "dev" || plugin.releaseChannel === "private";
-  const developmentReceiptStatus = plugin.developmentReceiptStatus ?? "inactive";
-  const access = plugin.accessMode === "licensed" && !developmentBuild
-    ? accessForProduct(plugin.pluginId)
-    : null;
-  const accessStatus = access?.status === "not_activated" && access.licenses?.some((license) => license.keyAvailable)
-    ? "activation_required"
-    : (access?.status ?? "not_activated");
   return `
     <span>${escapeHtml(plugin.displayName)}</span>
-    ${plugin.accessMode === "free" ? '<span class="plugin-channel-tag plugin-free-tag">Free</span>' : ""}
-    ${plugin.accessMode === "licensed" && developmentBuild ? `<span class="plugin-channel-tag plugin-invitation-access-tag" data-receipt-status="${escapeHtml(developmentReceiptStatus)}" title="Development receipt: ${escapeHtml(developmentReceiptStatus)}">Invitation access</span>` : ""}
-    ${plugin.accessMode === "licensed" && !developmentBuild ? `<span class="plugin-channel-tag plugin-access-tag" data-access-status="${escapeHtml(accessStatus)}">${escapeHtml(accessStatusLabel(accessStatus))}</span>` : ""}
-    ${plugin.accessMode === "unknown" ? '<span class="plugin-channel-tag plugin-access-unknown-tag">Access setup needed</span>' : ""}
     ${plugin.releaseChannel === "dev" ? '<span class="plugin-channel-tag plugin-dev-tag">Development</span>' : ""}
     ${plugin.releaseChannel === "private" ? '<span class="plugin-channel-tag plugin-dev-tag">Private</span>' : ""}
     ${plugin.betaRelease ? '<span class="plugin-channel-tag plugin-beta-tag">Beta</span>' : ""}
@@ -1055,24 +1049,14 @@ function normalizeIconUrl(raw) {
   return value;
 }
 
-function renderVersionDrawer(plugin) {
+function renderVersionTools(plugin) {
   const initialVersion = plugin.installedVersion ?? plugin.availableVersions[0]?.version ?? "";
-  const initialSelected = findVersionOption(plugin, initialVersion);
-  const showInitialInfo = hasVersionHighlights(plugin, initialSelected);
-  const wrapper = document.createElement("details");
-  wrapper.className = "version-drawer";
+  const wrapper = document.createElement("div");
+  wrapper.className = "version-tools";
   wrapper.innerHTML = `
-    <summary class="version-drawer-toggle">
-      <div class="version-drawer-copy">
-        <p class="eyebrow">Version history</p>
-        <p class="version-drawer-title">Older versions and rollback</p>
-      </div>
-      <span class="version-drawer-icon" aria-hidden="true"></span>
-    </summary>
-    <div class="version-tools">
       <div class="version-picker-row">
         <label class="version-picker">
-          <span>Choose a version</span>
+          <span>Older versions</span>
           <select data-plugin-id="${plugin.pluginId}">
             ${plugin.availableVersions
               .map(
@@ -1084,21 +1068,16 @@ function renderVersionDrawer(plugin) {
         </label>
         <div class="version-picker-actions">
           <button type="button" data-plugin-id="${plugin.pluginId}" data-action="install-selected">Install selected</button>
-          ${showInitialInfo ? releaseInfoButtonMarkup("rollback-info-button") : ""}
         </div>
       </div>
-      <p class="version-hint"></p>
-    </div>
   `;
 
   const select = wrapper.querySelector("select");
   const installSelectedButton = wrapper.querySelector('[data-action="install-selected"]');
-  const hint = wrapper.querySelector(".version-hint");
 
   const refreshCopy = () => {
     const selected = findVersionOption(plugin, select.value);
     installSelectedButton.textContent = rollbackButtonLabel(plugin, select.value);
-    hint.textContent = selectedVersionHint(plugin, select.value);
     const actions = wrapper.querySelector(".version-picker-actions");
     let infoButton = actions.querySelector(".rollback-info-button");
     const shouldShowInfo = hasVersionHighlights(plugin, selected);
@@ -1144,15 +1123,20 @@ function renderPlugins() {
 
   elements.pluginList.innerHTML = "";
 
-  for (const plugin of plugins) {
+  const query = elements.pluginSearch.value.trim().toLocaleLowerCase();
+  const matchingPlugins = plugins.filter((plugin) => plugin.displayName.toLocaleLowerCase().includes(query));
+  if (!matchingPlugins.length) {
+    elements.pluginList.innerHTML = '<div class="empty-state">No plugins match your search.</div>';
+    return;
+  }
+
+  for (const plugin of matchingPlugins) {
+    const seatPreview = isSeatPreviewPlugin(plugin);
     const card = document.createElement("article");
     card.className = `plugin-card ${cardToneClass(plugin)}`;
     card.dataset.pluginCardId = plugin.pluginId;
-    const installedVersion = plugin.installedVersion ?? (plugin.installed ? "Unknown" : "Not installed");
-    const managedBadge = plugin.managedInstall ? "Managed install" : "Detected install";
     const primaryLabel = actionLabel(plugin);
     const primaryRequest = actionRequest(plugin);
-    const helperText = actionHelperText(plugin, primaryLabel);
     const showLatestInfo = hasReleaseHighlights(plugin.releaseHighlights);
     const showDiagnostics = diagnosticsAvailable(plugin);
     card.innerHTML = `
@@ -1160,49 +1144,30 @@ function renderPlugins() {
         <div class="plugin-heading">
           ${pluginIconMarkup(plugin)}
           <h3>${pluginNameMarkup(plugin)}</h3>
+          ${pluginCompactMetaMarkup(plugin)}
         </div>
-        <span class="status-pill ${statusClass(plugin.status)} ${plugin.status === "Ready to install" ? "ready" : ""}">${plugin.status}</span>
+        <span class="status-pill ${statusClass(plugin.status)} ${plugin.status === "Ready to install" ? "ready" : ""}">${seatPreview ? "UI preview" : plugin.status}</span>
       </header>
 
-      <dl class="plugin-meta">
-        <div>
-          <dt>Installed</dt>
-          <dd>${installedVersion}</dd>
-        </div>
-        <div>
-          <dt>Latest</dt>
-          <dd>${plugin.latestVersion}</dd>
-        </div>
-        <div>
-          <dt>Location</dt>
-          <dd>${plugin.installPath}</dd>
-        </div>
-        <div>
-          <dt>Tracking</dt>
-          <dd>${plugin.installed ? managedBadge : "Ready to install"}</dd>
-        </div>
-      </dl>
-
       <div class="plugin-actions">
-        <button type="button" class="${primaryActionClass(primaryLabel)}" data-plugin-id="${plugin.pluginId}" data-action="${primaryRequest}">${primaryLabel}</button>
-        ${
-          helperText
-            ? `<p class="action-helper">${helperText}</p>`
-            : '<span class="action-helper-placeholder" aria-hidden="true"></span>'
-        }
-        <div class="plugin-action-icons">
-          ${showDiagnostics ? diagnosticsButtonMarkup("main-action-diagnostics-button") : ""}
-          ${showLatestInfo ? releaseInfoButtonMarkup("main-action-info-button") : ""}
+        <button type="button" class="plugin-main-action ${primaryActionClass(primaryLabel)}" data-plugin-id="${plugin.pluginId}" data-action="${primaryRequest}" ${seatPreview ? 'disabled title="Preview card only; no installer is configured."' : ""}>${primaryLabel}</button>
+        <div class="plugin-secondary-controls">
+          <div class="plugin-action-icons">
+            ${showDiagnostics ? diagnosticsButtonMarkup("main-action-diagnostics-button") : ""}
+            ${showLatestInfo ? releaseInfoButtonMarkup("main-action-info-button") : ""}
+          </div>
+          ${pluginAccessMarkup(plugin)}
         </div>
       </div>
-      ${pluginAccessMarkup(plugin)}
       <div class="plugin-operation-progress-host">${pluginOperationMarkup(plugin)}</div>
     `;
 
     const button = card.querySelector(`[data-action="${primaryRequest}"]`);
-    button.addEventListener("click", async () => {
-      await applyPluginAction(plugin.pluginId, primaryRequest);
-    });
+    if (!seatPreview) {
+      button.addEventListener("click", async () => {
+        await applyPluginAction(plugin.pluginId, primaryRequest);
+      });
+    }
     const infoButton = card.querySelector(".main-action-info-button");
     if (infoButton) {
       infoButton.addEventListener("click", () => {
@@ -1228,6 +1193,7 @@ function renderPlugins() {
         if (!target) return;
         if (action === "enter") openLicenseDialog(target);
         if (action === "manage") openManageAccessDialog(target);
+        if (action === "reactivate-invitation") reactivateInvitationProduct(target);
         if (action === "get" && target.licenseUrl) window.open(target.licenseUrl, "_blank", "noopener,noreferrer");
       });
     });
@@ -1247,10 +1213,6 @@ function renderPlugins() {
       );
     }
 
-    if ((plugin.availableVersions?.length ?? 0) > 1) {
-      card.appendChild(renderVersionDrawer(plugin));
-    }
-
     const maintenanceDrawer = renderMaintenanceDrawer(plugin);
     if (maintenanceDrawer) {
       card.appendChild(maintenanceDrawer);
@@ -1261,17 +1223,78 @@ function renderPlugins() {
 }
 
 function accessForProduct(productSlug) {
+  if (productSlug === "seat-preview" && hasLocalDevCatalog()) {
+    const used = state.seatPreviewDevices.filter((device) => device.status === "active").length;
+    return {
+      productSlug,
+      status: "active",
+      licenses: [{
+        licenseId: "preview-license",
+        email: "preview@example.invalid",
+        status: "active",
+        keyAvailable: false,
+        seats: { used, allowed: 3 }
+      }]
+    };
+  }
   return state.access?.products?.find((product) => product.productSlug === productSlug) ?? null;
+}
+
+function isSeatPreviewPlugin(plugin) {
+  return plugin?.pluginId === "seat-preview" && hasLocalDevCatalog();
+}
+
+function hasLocalDevCatalog() {
+  return (state.dashboard?.catalogSource ?? "").split("+").includes("local-dev");
+}
+
+function renderSeatPreviewAccessDialog(plugin) {
+  const used = state.seatPreviewDevices.filter((device) => device.status === "active").length;
+  elements.accessDialogTitle.textContent = `${plugin.displayName} access`;
+  elements.accessDialogBody.innerHTML = `
+    <p class="seat-preview-notice">Preview data only. These sample actions stay local and never contact the license service.</p>
+    <div class="access-source-row seat-preview-license-row">
+      <div><strong>preview@example.invalid</strong><small>Sample license · Licensed · Seats ${used}/3</small></div>
+    </div>
+    <div class="seat-preview-device-list" aria-label="Sample licensed devices">
+      ${state.seatPreviewDevices.map((device) => `
+        <div class="access-source-row seat-preview-device-row" data-preview-device="${escapeHtml(device.id)}">
+          <div><strong>${escapeHtml(device.name)}${device.current ? " · This device" : ""}</strong><small>${device.status === "active" ? "Using a seat" : "Seat free"}</small></div>
+          <div class="access-source-actions">
+            <button type="button" class="${device.status === "active" ? "danger-button" : "subtle-button"}" data-preview-seat-action="${device.status === "active" ? "free" : "reactivate"}" data-preview-device-id="${escapeHtml(device.id)}">${device.status === "active" ? "Free this seat" : "Reactivate this device"}</button>
+          </div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+  elements.accessDialogBody.querySelectorAll("[data-preview-seat-action]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const device = state.seatPreviewDevices.find((item) => item.id === button.dataset.previewDeviceId);
+      if (!device) return;
+      if (button.dataset.previewSeatAction === "free") {
+        if (!window.confirm(`Preview only: free the seat used by ${device.name}? No real device or license will change.`)) return;
+        device.status = "device_revoked";
+      } else {
+        if (!window.confirm(`Preview only: reactivate ${device.name}? No real device or license will change.`)) return;
+        device.status = "active";
+      }
+      renderSeatPreviewAccessDialog(plugin);
+      renderPlugins();
+    });
+  });
 }
 
 function accessStatusLabel(status) {
   return {
     active: "Licensed",
-    not_activated: "License required",
+    not_activated: "Not activated",
     activation_required: "Activation needed",
     expired: "Expired",
     device_limit_reached: "No seats available",
     revoked: "Revoked",
+    device_revoked: "Device removed",
+    awaiting_reactivation: "Reactivation pending",
+    upgrade_required: "Upgrade required",
     invalid: "Check license",
     verification_unconfigured: "Licensing unavailable",
     unknown: "Access unavailable"
@@ -1283,23 +1306,64 @@ function accessExpiryLabel(expiresAt) {
   return ` · Expires ${new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(expiresAt * 1000))}`;
 }
 
+function seatCountLabel(seats) {
+  if (!seats || !Number.isSafeInteger(seats.used) || seats.used < 0) return "—";
+  if (seats.allowed === null) return `${seats.used}/∞`;
+  if (!Number.isSafeInteger(seats.allowed) || seats.allowed < 1) return "—";
+  return `${seats.used}/${seats.allowed}`;
+}
+
+function seatSummary(licenses) {
+  return licenses?.length ? licenses.map((license) => seatCountLabel(license.seats)).join(" · ") : "—";
+}
+
+function pluginCompactMetaMarkup(plugin) {
+  const installed = plugin.installed ? plugin.installedVersion : null;
+  const latest = plugin.latestVersion;
+  const versions = installed && latest && installed !== latest
+    ? `<span class="version-installed">${escapeHtml(installed)}</span><span class="version-arrow" aria-hidden="true">→</span><strong class="version-latest">${escapeHtml(latest)}</strong>`
+    : ((installed || latest) ? `<strong class="version-latest">${escapeHtml(installed || latest)}</strong>` : "");
+  const versionDescription = `Installed: ${installed || (plugin.installed ? "Unknown" : "Not installed")}. Latest: ${latest || "Unknown"}.`;
+  const seats = plugin.accessMode === "licensed"
+    ? ( ["dev", "private"].includes(plugin.releaseChannel)
+      ? seatCountLabel(plugin.developmentSeats)
+      : seatSummary(accessForProduct(plugin.pluginId)?.licenses) )
+    : "—";
+  const knownSeats = seats !== "—" && !seats.includes("—");
+  return `<div class="plugin-compact-meta">
+    ${versions ? `<span class="compact-meta-item" title="${escapeHtml(versionDescription)}" aria-label="${escapeHtml(versionDescription)}"><span class="compact-meta-label">Version</span><span class="compact-meta-version">${versions}</span></span>` : ""}
+    ${knownSeats ? `<span class="compact-meta-item" title="Seats used / allowed" aria-label="Seats used / allowed: ${escapeHtml(seats)}"><span class="compact-meta-label">Seats</span><strong>${escapeHtml(seats)}</strong></span>` : ""}
+  </div>`;
+}
+
 function pluginAccessMarkup(plugin) {
-  if (plugin.accessMode !== "licensed" || ["dev", "private"].includes(plugin.releaseChannel)) return "";
+  if (plugin.accessMode === "free") return '<div class="product-access-inline"><span class="plugin-channel-tag plugin-free-tag">Free</span></div>';
+  if (plugin.accessMode === "unknown") return '<div class="product-access-inline"><span class="plugin-channel-tag plugin-access-unknown-tag">Access setup needed</span></div>';
+  if (plugin.accessMode !== "licensed") return "";
+  if (["dev", "private"].includes(plugin.releaseChannel)) {
+    return `<div class="product-access-inline">
+      <span class="plugin-channel-tag plugin-invitation-access-tag" data-receipt-status="${escapeHtml(plugin.developmentReceiptStatus ?? "inactive")}" title="Development receipt: ${escapeHtml(plugin.developmentReceiptStatus ?? "inactive")}">Invitation access</span>
+      ${state.dashboard?.manager?.developmentInvitationConnected && plugin.developmentReceiptStatus !== "active" ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="reactivate-invitation">Reactivate this device</button>` : ""}
+    </div>`;
+  }
   const access = accessForProduct(plugin.pluginId);
-  const status = access?.status ?? "not_activated";
+  const status = access?.status === "not_activated" && access.licenses?.some((license) => license.keyAvailable)
+    ? "activation_required"
+    : (access?.status ?? "not_activated");
   const activated = access?.licenses?.length > 0;
+  const needsKey = ["not_activated", "activation_required", "expired", "invalid"].includes(status)
+    || (!activated && ["device_revoked", "revoked", "awaiting_reactivation", "upgrade_required"].includes(status));
   return `
-    <section class="product-access ${status}" aria-label="${escapeHtml(plugin.displayName)} product access">
+    <div class="product-access-inline" aria-label="${escapeHtml(plugin.displayName)} product access">
       <div class="product-access-summary">
         <span class="license-status-pill" data-status="${status}">${accessStatusLabel(status)}${accessExpiryLabel(access?.expiresAt)}</span>
-        <span class="product-access-source">${activated ? `${access.licenses.length} license source${access.licenses.length === 1 ? "" : "s"}` : "No license connected"}</span>
       </div>
       <div class="product-access-actions">
-        <button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="enter">Enter license key</button>
+        ${needsKey ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="enter">${status === "expired" ? "Enter replacement key" : "Enter license key"}</button>` : ""}
         ${activated ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="manage">Manage access</button>` : ""}
-        ${plugin.licenseUrl ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="get">Get a license</button>` : ""}
+        ${plugin.licenseUrl && status !== "active" ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="get">Get a license</button>` : ""}
       </div>
-    </section>
+    </div>
   `;
 }
 
@@ -1319,7 +1383,6 @@ function renderDashboard() {
   elements.platformIcon.innerHTML = managerPlatformIconMarkup(manager.platform);
   elements.managerIdentity.setAttribute("aria-label", `Manager version ${manager.appVersion} · ${manager.platform} / ${manager.arch}`);
   elements.catalogSource.textContent = state.dashboard.catalogSource.replace(/\+/g, " + ").replace(/-/g, " ");
-  elements.updaterStatus.textContent = manager.updaterConfigured ? "Configured" : "Not configured";
   applyReleaseControlState();
   renderPlugins();
   showDevelopmentCatalogWarning();
@@ -1385,6 +1448,52 @@ async function updateDevelopmentBuildsPreference(enabled) {
   }
 }
 
+async function loadDeviceNameSettings() {
+  const [customName, defaultName] = await invoke("device_name_settings");
+  elements.deviceNameDisplay.textContent = customName === ""
+    ? "Unnamed device"
+    : (customName ?? defaultName ?? "Unnamed device");
+  deviceNameValue = customName ?? defaultName ?? "";
+  elements.deviceNameInput.value = deviceNameValue;
+}
+
+function setDeviceNameEditing(editing) {
+  elements.deviceNameInput.value = deviceNameValue;
+  elements.deviceNameForm.classList.toggle("hidden", !editing);
+  elements.editDeviceNameButton.setAttribute("aria-expanded", String(editing));
+  if (editing) {
+    elements.deviceNameInput.focus();
+    elements.deviceNameInput.select();
+  } else {
+    elements.editDeviceNameButton.focus();
+  }
+}
+
+async function saveDeviceName() {
+  const value = elements.deviceNameInput.value;
+  if (value !== null && (Array.from(value.replace(/^ +| +$/g, "")).length > 100 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value))) {
+    elements.deviceNameInput.setCustomValidity("Use up to 100 characters without control characters.");
+    elements.deviceNameInput.reportValidity();
+    return;
+  }
+  elements.deviceNameInput.setCustomValidity("");
+  try {
+    await invoke("set_device_name", { deviceName: value });
+    await loadDeviceNameSettings();
+    setDeviceNameEditing(false);
+    logActivity("Device name saved.");
+  } catch (error) {
+    showAlert(parseUiError(error, "Couldn't update the device name."));
+    return;
+  }
+  if (await refreshLicenseAccess()) {
+    renderPlugins();
+    logActivity("Connected license refresh completed.");
+  } else {
+    logActivity("Device name saved locally. License sync will be retried on the next startup.");
+  }
+}
+
 async function activateDevelopmentReceiptsForCatalog() {
   const plugins = (state.dashboard?.plugins ?? [])
     .filter((plugin) =>
@@ -1414,8 +1523,16 @@ async function activateDevelopmentReceiptsForCatalog() {
     }
     if (plugin.developmentReceiptStatus === "active") {
       activatedDevelopmentProducts.add(plugin.pluginId);
+      try {
+        plugin.developmentSeats = await invoke("development_seat_counts", {
+          productSlug: plugin.pluginId
+        });
+      } catch {
+        plugin.developmentSeats = undefined;
+      }
     } else {
       activatedDevelopmentProducts.delete(plugin.pluginId);
+      plugin.developmentSeats = undefined;
     }
     completedChecks += 1;
     reportAccessProgress(plugin.displayName, "Receipt status checked");
@@ -1434,17 +1551,18 @@ async function activateDevelopmentReceiptsForCatalog() {
   }
   for (const productSlug of products) {
     const plugin = plugins.find((item) => item.pluginId === productSlug);
-    if (activatedDevelopmentProducts.has(productSlug)) {
-      completedChecks += 1;
-      reportAccessProgress(plugin?.displayName, "Receipt already active");
-      continue;
-    }
-    reportAccessProgress(plugin?.displayName, "Refreshing receipt");
+    reportAccessProgress(plugin?.displayName, "Refreshing invitation access");
     try {
-      await invoke("activate_development_access", { productSlug });
+      const command = activatedDevelopmentProducts.has(productSlug)
+        ? "refresh_development_access"
+        : "activate_development_access";
+      const access = await invoke(command, { productSlug });
       activatedDevelopmentProducts.add(productSlug);
-      if (plugin) plugin.developmentReceiptStatus = "active";
-      logActivity(`Development receipt activated for ${productSlug}.`);
+      if (plugin) {
+        plugin.developmentReceiptStatus = access.status;
+        if (access.seats) plugin.developmentSeats = access.seats;
+      }
+      logActivity(`Development access refreshed for ${productSlug}.`);
     } catch (error) {
       const parsed = parseUiError(error, `Development receipt is unavailable for ${productSlug}.`);
       logActivity(`Development receipt unavailable for ${productSlug}: ${activityErrorSummary(parsed)}`);
@@ -1877,11 +1995,17 @@ function openInvitationSettings() {
 }
 
 let activeLicenseProduct = null;
+let activeLicenseRecovery = false;
 
-function openLicenseDialog(plugin) {
+function openLicenseDialog(plugin, recovery = false) {
   if (!elements.licenseDialog) return;
   activeLicenseProduct = plugin;
+  activeLicenseRecovery = recovery;
   elements.licenseProductName.textContent = plugin.displayName;
+  elements.licenseDialog.querySelector('[type="submit"]').textContent = recovery ? "Reactivate this device" : "Activate";
+  elements.licenseDialog.querySelector(".invitation-dialog-copy").textContent = recovery
+    ? "Enter the saved license key to reactivate this product on this device."
+    : "Activate this license for the selected product.";
   elements.licenseKey.value = "";
   elements.licenseKeyFeedback.textContent = "";
   openDialog(elements.licenseDialog);
@@ -1890,6 +2014,11 @@ function openLicenseDialog(plugin) {
 
 function openManageAccessDialog(plugin) {
   if (!elements.accessDialog) return;
+  if (isSeatPreviewPlugin(plugin)) {
+    renderSeatPreviewAccessDialog(plugin);
+    openDialog(elements.accessDialog);
+    return;
+  }
   const access = accessForProduct(plugin.pluginId);
   elements.accessDialogTitle.textContent = `${plugin.displayName} access`;
   const licenses = access?.licenses ?? [];
@@ -1898,15 +2027,25 @@ function openManageAccessDialog(plugin) {
         <div class="access-source-row">
           <div>
             <strong>${escapeHtml(license.email || license.licenseId)}</strong>
-            <small>${license.email ? `License #${escapeHtml(license.licenseId)} · ` : ""}${accessStatusLabel(license.status)}${accessExpiryLabel(license.expiresAt)}</small>
+            <small>${license.email ? `License #${escapeHtml(license.licenseId)} · ` : ""}${accessStatusLabel(license.status)}${accessExpiryLabel(license.expiresAt)} · Seats ${seatCountLabel(license.seats)}</small>
           </div>
-          <button type="button" class="danger-button" data-manage-license-id="${escapeHtml(license.licenseId)}" data-manage-product="${escapeHtml(plugin.pluginId)}">Deactivate this product</button>
+          <div class="access-source-actions">
+            ${["device_revoked", "awaiting_reactivation", "upgrade_required", "not_activated"].includes(license.status) ? `<button type="button" class="subtle-button" data-reactivate-license-id="${escapeHtml(license.licenseId)}" data-reactivate-key-available="${license.keyAvailable}" data-manage-product="${escapeHtml(plugin.pluginId)}">Reactivate this device</button>` : ""}
+            <button type="button" class="danger-button" data-manage-license-id="${escapeHtml(license.licenseId)}" data-manage-product="${escapeHtml(plugin.pluginId)}">Free this seat</button>
+          </div>
         </div>
       `).join("")
-    : '<p class="empty-state">No license sources are stored for this product.</p>';
+    : '<p class="empty-state">No licenses are stored for this product.</p>';
+  if (licenses.length) {
+    elements.accessDialogBody.insertAdjacentHTML("beforeend", '<button type="button" class="subtle-button" data-add-license>Add another license</button>');
+    elements.accessDialogBody.querySelector("[data-add-license]").addEventListener("click", () => {
+      closeDialog(elements.accessDialog);
+      openLicenseDialog(plugin);
+    });
+  }
   elements.accessDialogBody.querySelectorAll("[data-manage-license-id]").forEach((button) => {
     button.addEventListener("click", async () => {
-      if (!window.confirm(`Deactivate ${plugin.displayName} from this device for this license source?`)) return;
+      if (!window.confirm(`Deactivate ${plugin.displayName} on this device and free its seat?`)) return;
       button.disabled = true;
       try {
         state.access = await invoke("deactivate_access", {
@@ -1923,6 +2062,28 @@ function openManageAccessDialog(plugin) {
       }
     });
   });
+  elements.accessDialogBody.querySelectorAll("[data-reactivate-license-id]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (button.dataset.reactivateKeyAvailable !== "true") {
+        closeDialog(elements.accessDialog);
+        openLicenseDialog(plugin, true);
+        return;
+      }
+      button.disabled = true;
+      try {
+        state.access = await invoke("reactivate_access", {
+          licenseId: button.dataset.reactivateLicenseId,
+          productSlug: button.dataset.manageProduct
+        });
+        closeDialog(elements.accessDialog);
+        renderPlugins();
+        logActivity(`${plugin.displayName}: product access reactivated on this device.`);
+      } catch (error) {
+        button.disabled = false;
+        showAlert(parseUiError(error, `Couldn’t reactivate ${plugin.displayName} access.`));
+      }
+    });
+  });
   openDialog(elements.accessDialog);
 }
 
@@ -1934,17 +2095,27 @@ async function submitLicenseActivation(event) {
     elements.licenseKeyFeedback.textContent = "Enter a license key.";
     return;
   }
-  elements.licenseKeyFeedback.textContent = "Activating this key across its product entitlements…";
+  elements.licenseKeyFeedback.textContent = activeLicenseRecovery
+    ? "Reactivating this product on this device…"
+    : "Activating this key across its product entitlements…";
   elements.licenseForm.querySelector('[type="submit"]').disabled = true;
   try {
-    const result = await invoke("activate_access", { key, productSlug: plugin.pluginId });
-    state.access = result.state;
-    const summary = result.products.map((product) => `${product.productSlug}: ${accessStatusLabel(product.status)}`).join("; ");
+    const result = activeLicenseRecovery
+      ? await invoke("reactivate_access_with_key", { key, productSlug: plugin.pluginId })
+      : await invoke("activate_access", { key, productSlug: plugin.pluginId });
+    state.access = activeLicenseRecovery ? result : result.state;
+    const summary = activeLicenseRecovery
+      ? "This product was reactivated on this device."
+      : result.products.map((product) => `${product.productSlug}: ${accessStatusLabel(product.status)}`).join("; ");
     closeDialog(elements.licenseDialog);
     renderPlugins();
-    logActivity(`License activated. ${summary || "No product entitlements were returned."}`);
+    logActivity(activeLicenseRecovery
+      ? `${plugin.displayName}: ${summary}`
+      : `License activated. ${summary || "No product entitlements were returned."}`);
   } catch (error) {
-    const parsed = parseUiError(error, "Couldn’t activate this license key.");
+    const parsed = parseUiError(error, activeLicenseRecovery
+      ? "Couldn’t reactivate this product on this device."
+      : "Couldn’t activate this license key.");
     elements.licenseKeyFeedback.textContent = parsed.summary;
     showAlert(parsed);
     logActivity(`License activation failed: ${activityErrorSummary(parsed)}`);
@@ -1953,14 +2124,33 @@ async function submitLicenseActivation(event) {
   }
 }
 
+async function reactivateInvitationProduct(plugin) {
+  const button = [...elements.pluginList.querySelectorAll('[data-license-action="reactivate-invitation"]')]
+    .find((candidate) => candidate.dataset.licenseProduct === plugin.pluginId);
+  if (button) button.disabled = true;
+  try {
+    const access = await invoke("reactivate_development_access", { productSlug: plugin.pluginId });
+    plugin.developmentReceiptStatus = access.status;
+    if (access.seats) plugin.developmentSeats = access.seats;
+    renderPlugins();
+    logActivity(`${plugin.displayName}: invitation access reactivated on this device.`);
+  } catch (error) {
+    showAlert(parseUiError(error, `Couldn’t reactivate ${plugin.displayName} invitation access.`));
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 async function refreshLicenseAccess() {
   const products = (state.dashboard?.plugins ?? [])
-    .filter((plugin) => plugin.accessMode === "licensed" && !["dev", "private"].includes(plugin.releaseChannel))
+    .filter((plugin) => plugin.accessMode === "licensed" && !["dev", "private"].includes(plugin.releaseChannel) && !isSeatPreviewPlugin(plugin))
     .map((plugin) => plugin.pluginId);
   try {
     state.access = await invoke("refresh_access", { productSlugs: products });
+    return true;
   } catch (error) {
     logActivity(`License refresh unavailable: ${parseUiError(error, "License access is unavailable.").summary}`);
+    return false;
   }
 }
 
@@ -2254,6 +2444,7 @@ async function openSupportLink() {
 }
 
 elements.refreshButton.addEventListener("click", refreshDashboard);
+elements.pluginSearch.addEventListener("input", renderPlugins);
 elements.updateButton.addEventListener("click", checkForManagerUpdates);
 elements.supportButton.addEventListener("click", openSupportLink);
 elements.alertDismiss.addEventListener("click", hideAlert);
@@ -2298,6 +2489,20 @@ bindEvent(elements.licenseForm, "submit", submitLicenseActivation);
 bindEvent(elements.licenseDialogClose, "click", () => closeDialog(elements.licenseDialog));
 bindEvent(elements.licenseDialogCancel, "click", () => closeDialog(elements.licenseDialog));
 bindEvent(elements.accessDialogClose, "click", () => closeDialog(elements.accessDialog));
+bindEvent(elements.editDeviceNameButton, "click", () => setDeviceNameEditing(elements.deviceNameForm.classList.contains("hidden")));
+bindEvent(elements.deviceNameForm, "submit", (event) => {
+  event.preventDefault();
+  saveDeviceName();
+});
+bindEvent(elements.cancelDeviceNameButton, "click", () => {
+  setDeviceNameEditing(false);
+});
+bindEvent(elements.deviceNameForm, "keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    elements.cancelDeviceNameButton.click();
+  }
+});
 elements.releaseHighlightsClose.addEventListener("click", closeReleaseHighlightsDialog);
 elements.releaseHighlightsDialog.addEventListener("cancel", (event) => {
   event.preventDefault();
@@ -2339,6 +2544,7 @@ listen("plugin-log-export-progress", (event) => {
 });
 
 hydrateInvitationReceipt().finally(async () => {
+  await loadDeviceNameSettings().catch((error) => logActivity(`Device name settings unavailable: ${String(error)}`));
   await refreshDashboard();
   await refreshLicenseAccess();
   renderPlugins();

@@ -89,14 +89,11 @@ impl OperationProgressReporter {
         {
             bytes.extend_from_slice(&chunk);
             let downloaded = bytes.len() as u64;
-            let current_percent = total_bytes
-                .filter(|total| *total > 0)
-                .map(|total| {
-                    let fraction = downloaded.min(total) as f64 / total as f64;
-                    (percent_start as f64
-                        + percent_end.saturating_sub(percent_start) as f64 * fraction)
-                        .round() as u8
-                });
+            let current_percent = total_bytes.filter(|total| *total > 0).map(|total| {
+                let fraction = downloaded.min(total) as f64 / total as f64;
+                (percent_start as f64 + percent_end.saturating_sub(percent_start) as f64 * fraction)
+                    .round() as u8
+            });
             let should_report = match current_percent {
                 Some(percent) => last_reported_percent != Some(percent),
                 None => downloaded.saturating_sub(last_reported_bytes) >= 512 * 1024,
@@ -108,7 +105,13 @@ impl OperationProgressReporter {
             }
         }
 
-        self.transfer(bytes.len() as u64, total_bytes, percent_start, percent_end, label);
+        self.transfer(
+            bytes.len() as u64,
+            total_bytes,
+            percent_start,
+            percent_end,
+            label,
+        );
         Ok(bytes)
     }
 }

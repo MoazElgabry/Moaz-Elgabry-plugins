@@ -17,6 +17,7 @@ pub struct DevelopmentAccessStatus {
     pub product_slug: String,
     pub status: String,
     pub device_id: String,
+    pub seats: Option<SeatCounts>,
     pub expires_at: Option<i64>,
     pub development_bundle: Option<String>,
     pub development_bundles: Vec<String>,
@@ -49,6 +50,14 @@ pub struct LicenseSourceStatus {
     pub status: String,
     pub expires_at: Option<i64>,
     pub key_available: bool,
+    pub seats: Option<SeatCounts>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatCounts {
+    pub used: u32,
+    pub allowed: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,7 +79,11 @@ pub struct AccessOperationResult {
 /// Catalog access is explicit. Missing or unknown values remain unknown so a
 /// future product cannot accidentally inherit paid controls.
 pub fn normalize_access_mode(access_mode: Option<&str>) -> String {
-    match access_mode.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+    match access_mode
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("free") => "free".to_string(),
         Some("licensed") | Some("watermarked_license") => "licensed".to_string(),
         _ => "unknown".to_string(),
@@ -340,7 +353,10 @@ impl UiError {
 }
 
 fn safe_diagnostic_details(code: &str, summary: &str, raw_details: &str) -> String {
-    if matches!(code, "host_running" | "resolve_running" | "insufficient_disk_space") {
+    if matches!(
+        code,
+        "host_running" | "resolve_running" | "insufficient_disk_space"
+    ) {
         return String::new();
     }
 
@@ -363,9 +379,7 @@ fn contains_sensitive_diagnostic_data(details: &str) -> bool {
     let lower = details.to_ascii_lowercase();
     let bytes = details.as_bytes();
     let has_windows_path = bytes.windows(3).any(|window| {
-        window[0].is_ascii_alphabetic()
-            && window[1] == b':'
-            && matches!(window[2], b'\\' | b'/')
+        window[0].is_ascii_alphabetic() && window[1] == b':' && matches!(window[2], b'\\' | b'/')
     });
 
     has_windows_path
@@ -396,21 +410,21 @@ fn classify_error<'a>(
     if details.contains("PM-DEV-KEY-REJECTED") {
         return (
             "development_key_rejected",
-            "WordPress rejected the saved invitation key. Reconnect using the current key.",
+            "The saved invitation key was rejected. Reconnect using the current key.",
         );
     }
 
     if details.contains("PM-DEV-ARTIFACT-DENIED") {
         return (
             "development_artifact_denied",
-            "The invitation was accepted, but WordPress denied access to this artifact. Check the invitation’s project access and the release’s availability.",
+            "The invitation was accepted, but access to this artifact was denied. Check the invitation’s project access and the release’s availability.",
         );
     }
 
     if details.contains("PM-DEV-DOWNLOAD-DENIED") {
         return (
             "development_download_denied",
-            "WordPress rejected the protected artifact download after issuing a ticket. The ticket or artifact authorization may have expired or changed.",
+            "The protected artifact download was rejected after a ticket was issued. The ticket or artifact authorization may have expired or changed.",
         );
     }
 
@@ -421,31 +435,33 @@ fn classify_error<'a>(
         );
     }
 
-    if details.contains("PM-DEV-TICKET-WP-REST-DENIED") {
+    if details.contains("PM-DEV-TICKET-REST-DENIED")
+        || details.contains("PM-DEV-TICKET-WP-REST-DENIED")
+    {
         return (
             "development_ticket_rest_denied",
-            "WordPress REST access control blocked the ticket request before invitation access could be checked. Share the troubleshooting code with support.",
+            "Access controls blocked the ticket request before invitation access could be checked. Share the troubleshooting code with support.",
         );
     }
 
     if details.contains("PM-DEV-TICKET-NON-JSON-403") {
         return (
             "development_ticket_upstream_forbidden",
-            "A server or security layer denied the ticket request before WordPress returned its normal API response. Share the troubleshooting code with support.",
+            "The download service denied the ticket request with an unexpected response. Share the troubleshooting code with support.",
         );
     }
 
     if details.contains("PM-DEV-TICKET-UNCLASSIFIED-403") {
         return (
             "development_ticket_unclassified_forbidden",
-            "The ticket request received an unrecognized 403 response. The request reference can be matched against WordPress activity if the request reached the plugin.",
+            "The ticket request received an unrecognized forbidden response. The request reference may match server activity if the request reached the download service.",
         );
     }
 
     if details.contains("PM-DEV-TICKET-SERVER-ERROR") {
         return (
             "development_ticket_server_error",
-            "WordPress could not issue a protected download ticket. Share the troubleshooting code with support.",
+            "The download service could not issue a protected download ticket. Share the troubleshooting code with support.",
         );
     }
 
@@ -456,24 +472,26 @@ fn classify_error<'a>(
         );
     }
 
-    if details.contains("PM-DEV-DOWNLOAD-WP-REST-DENIED") {
+    if details.contains("PM-DEV-DOWNLOAD-REST-DENIED")
+        || details.contains("PM-DEV-DOWNLOAD-WP-REST-DENIED")
+    {
         return (
             "development_download_rest_denied",
-            "WordPress REST access control blocked the protected artifact request. Share the troubleshooting code with support.",
+            "Access controls blocked the protected artifact request. Share the troubleshooting code with support.",
         );
     }
 
     if details.contains("PM-DEV-DOWNLOAD-SERVER-ERROR") {
         return (
             "development_download_server_error",
-            "WordPress could not deliver the protected artifact. Share the troubleshooting code with support.",
+            "The download service could not deliver the protected artifact. Share the troubleshooting code with support.",
         );
     }
 
     if details.contains("PM-DEV-DOWNLOAD-NON-JSON-403") {
         return (
             "development_download_upstream_forbidden",
-            "A server or security layer denied the protected artifact request before WordPress returned its normal API response. Share the troubleshooting code with support.",
+            "The download service denied the artifact request with an unexpected response. Share the troubleshooting code with support.",
         );
     }
 
@@ -528,10 +546,7 @@ fn classify_error<'a>(
         } else {
             "Close the supported host application before installing or updating this plugin, then try again."
         };
-        return (
-            "host_running",
-            summary,
-        );
+        return ("host_running", summary);
     }
 
     let lower = details.to_ascii_lowercase();

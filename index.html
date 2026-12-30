@@ -28,8 +28,22 @@
             </div>
             <div class="manager-overview">
               <div class="button-row manager-action-row">
-                <button id="refresh-button" class="primary">Refresh Plugin Catalog</button>
-                <button id="check-updates-button">Check for Manager Updates</button>
+                <button id="refresh-button" class="primary" aria-label="Refresh Plugin Catalog" title="Refresh Plugin Catalog"><span class="button-label-full">Refresh Plugin Catalog</span><span class="button-label-short">Refresh catalog</span></button>
+                <button id="check-updates-button" aria-label="Check for Manager Updates" title="Check for Manager Updates"><span class="button-label-full">Check for Manager Updates</span><span class="button-label-short">Check updates</span></button>
+              </div>
+              <div class="device-name-setting">
+                <div class="device-name-row">
+                  <svg class="device-name-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4" stroke-linecap="round"/></svg>
+                  <span id="device-name-display">—</span>
+                  <button id="edit-device-name-button" class="icon-button device-name-edit" type="button" aria-label="Edit device name" title="Edit device name" aria-expanded="false">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m14 5 5 5M4 20l5-1 11-11a2.1 2.1 0 0 0-5-5L4 15z" stroke-linejoin="round"/></svg>
+                  </button>
+                </div>
+                <form id="device-name-form" class="device-name-controls hidden">
+                  <input id="device-name-input" aria-label="Device name" type="text" autocomplete="off" />
+                  <button id="save-device-name-button" class="device-name-confirm" type="submit" aria-label="Save device name" title="Save"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m5 12 4 4L19 6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                  <button id="cancel-device-name-button" class="device-name-cancel" type="button" aria-label="Cancel editing" title="Cancel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" stroke-linecap="round"/></svg></button>
+                </form>
               </div>
             </div>
             <details class="manager-details">
@@ -38,10 +52,6 @@
                 <div>
                   <dt>Catalog:</dt>
                   <dd id="catalog-source">-</dd>
-                </div>
-                <div>
-                  <dt>Updater:</dt>
-                  <dd id="updater-status">-</dd>
                 </div>
               </dl>
               <label class="toggle-row" for="beta-releases-toggle">
@@ -134,6 +144,11 @@
             <div>
               <h2 class="plugins-title">Plugins</h2>
             </div>
+            <label class="plugin-search">
+              <span class="visually-hidden">Search plugin names</span>
+              <input id="plugin-search" type="search" placeholder="Search plugins" autocomplete="off" />
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5" stroke-linecap="round"/></svg>
+            </label>
           </div>
 
           <div id="plugin-list" class="plugin-list">

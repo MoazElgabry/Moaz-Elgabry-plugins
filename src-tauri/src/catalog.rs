@@ -3,13 +3,13 @@ use crate::models::{
     CatalogEntry, DashboardState, ManagerSummary, PlatformPackage, PluginCatalogIndex,
     PluginManifest, PluginRelease, PluginStatus, ResolvedPlugin, VersionOption,
 };
-use crate::settings;
 use crate::operation_progress::OperationProgressReporter;
+use crate::settings;
 use anyhow::{anyhow, Context, Result};
 use reqwest::header::{CACHE_CONTROL, PRAGMA};
 use reqwest::Client;
-use serde::de::DeserializeOwned;
 use semver::Version;
+use serde::de::DeserializeOwned;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -250,9 +250,15 @@ fn build_plugin_status(
         channel_switch_available,
         access_mode: crate::models::catalog_access_mode(
             &entry.plugin_id,
-            entry.access_mode.as_deref().or(manifest.access_mode.as_deref()),
+            entry
+                .access_mode
+                .as_deref()
+                .or(manifest.access_mode.as_deref()),
         ),
-        license_url: entry.license_url.clone().or_else(|| manifest.license_url.clone()),
+        license_url: entry
+            .license_url
+            .clone()
+            .or_else(|| manifest.license_url.clone()),
         channel_switch_mode,
         catalog_behind_installed,
         status,
@@ -340,7 +346,10 @@ fn version_options(
             &manifest.version,
             installed_version,
             is_current_latest,
-            release.channel.as_deref().unwrap_or_else(|| channel_for_version(&version)),
+            release
+                .channel
+                .as_deref()
+                .unwrap_or_else(|| channel_for_version(&version)),
         );
         let channel = release
             .channel
@@ -395,7 +404,11 @@ fn version_option_action_label(
     channel: &str,
 ) -> String {
     if matches!(channel, "dev" | "private") {
-        let label = if channel == "private" { "private" } else { "development" };
+        let label = if channel == "private" {
+            "private"
+        } else {
+            "development"
+        };
         return match installed_version {
             Some(current) if current == version => format!("Reinstall this {label} build"),
             Some(current) => match version_cmp(version, current) {
@@ -601,7 +614,10 @@ fn collect_releases(manifest: &PluginManifest) -> Vec<PluginRelease> {
     let mut releases = Vec::with_capacity(1 + manifest.available_versions.len());
     releases.push(PluginRelease {
         version: manifest.version.clone(),
-        channel: manifest.channel.clone().or_else(|| Some(channel_for_version(&manifest.version).to_string())),
+        channel: manifest
+            .channel
+            .clone()
+            .or_else(|| Some(channel_for_version(&manifest.version).to_string())),
         release_date: manifest.release_date.clone(),
         release_notes_url: manifest.release_notes_url.clone(),
         release_highlights: manifest.release_highlights.clone(),
@@ -651,12 +667,9 @@ async fn load_catalog_bundle(
             .0
             .saturating_add(((range as u16 * 3) / 4) as u8),
     );
-    let mut bundle = load_public_catalog_bundle(
-        app_settings.beta_releases_enabled,
-        progress,
-        public_span,
-    )
-    .await?;
+    let mut bundle =
+        load_public_catalog_bundle(app_settings.beta_releases_enabled, progress, public_span)
+            .await?;
     if !app_settings.development_builds_enabled {
         if let Some(progress) = progress {
             progress.update(
@@ -669,11 +682,7 @@ async fn load_catalog_bundle(
     }
 
     if let Some(progress) = progress {
-        progress.update(
-            Some(public_span.1),
-            "Refreshing development access",
-            None,
-        );
+        progress.update(Some(public_span.1), "Refreshing development access", None);
     }
     match crate::development::catalog_from_credential().await {
         Ok(Some(catalog)) => {
@@ -697,13 +706,15 @@ async fn load_catalog_bundle(
             );
         }
         Err(error) => {
-            bundle.development_warning = Some(if crate::development::invitation_was_rejected(&error) {
-                format!("{error} Public stable and beta releases remain available.")
-            } else {
-                format!(
+            bundle.development_warning = Some(
+                if crate::development::invitation_was_rejected(&error) {
+                    format!("{error} Public stable and beta releases remain available.")
+                } else {
+                    format!(
                     "Development builds could not be refreshed. Public stable and beta releases remain available. {error:#}"
                 )
-            });
+                },
+            );
         }
     }
     if let Some(progress) = progress {
@@ -776,7 +787,10 @@ async fn load_public_catalog_bundle(
             progress.update(
                 Some(percent.round() as u8),
                 "Loading plugin releases",
-                Some(format!("{} of {total_entries} plugin entries loaded", index + 1)),
+                Some(format!(
+                    "{} of {total_entries} plugin entries loaded",
+                    index + 1
+                )),
             );
         }
     }
@@ -899,10 +913,11 @@ fn overlay_development_catalog(
                 .as_ref()
                 .map(|manifest| manifest.display_name.clone())
                 .unwrap_or_else(|| development_name.clone()),
-            icon_url: private_plugin_icons
-                .get(&plugin_id)
-                .cloned()
-                .or_else(|| existing.as_ref().and_then(|manifest| manifest.icon_url.clone())),
+            icon_url: private_plugin_icons.get(&plugin_id).cloned().or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|manifest| manifest.icon_url.clone())
+            }),
             version: target.release.version.clone(),
             channel: Some(target.channel.clone()),
             release_date: target.release.release_date.clone(),
@@ -1545,7 +1560,10 @@ mod tests {
             },
         );
 
-        assert_eq!(bundle.release_channels.get("bgrade").map(String::as_str), Some("private"));
+        assert_eq!(
+            bundle.release_channels.get("bgrade").map(String::as_str),
+            Some("private")
+        );
         let manifest = bundle.manifests.get("bgrade").unwrap();
         assert_eq!(manifest.channel.as_deref(), Some("private"));
         let options = version_options(manifest, Some("0.1.0"));

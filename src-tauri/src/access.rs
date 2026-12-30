@@ -8,7 +8,7 @@
 use crate::credentials;
 use crate::models::{
     AccessOperationResult, AccessProductResult, AccessProductStatus, AccessState,
-    DevelopmentAccessStatus, LicenseSourceStatus,
+    DevelopmentAccessStatus, LicenseSourceStatus, SeatCounts,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -58,6 +58,8 @@ pub struct ReceiptPayload {
     pub development_bundles: Option<Vec<String>>,
     #[serde(default)]
     pub grants: Vec<String>,
+    #[serde(default)]
+    pub activation_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +72,17 @@ struct ProductResponse {
     expires_at: Option<i64>,
     #[serde(default)]
     receipt: Option<ReceiptEnvelope>,
+    #[serde(default)]
+    seats_used: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_seat_limit")]
+    seats_allowed: Option<Option<u32>>,
+}
+
+fn deserialize_seat_limit<'de, D>(deserializer: D) -> Result<Option<Option<u32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u32>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -101,9 +114,26 @@ impl FlexibleLicenseId {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 struct AccessRequest<'a> {
+    include_seat_counts: bool,
     key: &'a str,
     device_id: &'a str,
     product_slug: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_version: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct ReactivateRequest<'a> {
+    include_seat_counts: bool,
+    key: &'a str,
+    device_id: &'a str,
+    product_slug: &'a str,
+    receipt_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +146,8 @@ struct StoredProductAccess {
     status: String,
     expires_at: Option<i64>,
     receipt: Option<ReceiptEnvelope>,
+    #[serde(default)]
+    seats: Option<SeatCounts>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +162,7 @@ pub fn status() -> Result<AccessState> {
     match read_legacy_hyogen_receipt(&device_id, false) {
         Ok(Some(legacy)) => records.push(VerifiedStoredProduct {
             stored: StoredProductAccess {
+                seats: None,
                 license_id: "legacy-hyogen".to_string(),
                 email: None,
                 product_slug: HYOGEN_PRODUCT_SLUG.to_string(),
@@ -142,6 +175,7 @@ pub fn status() -> Result<AccessState> {
         Ok(None) => {}
         Err(error) => records.push(VerifiedStoredProduct {
             stored: StoredProductAccess {
+                seats: None,
                 license_id: "legacy-hyogen".to_string(),
                 email: None,
                 product_slug: HYOGEN_PRODUCT_SLUG.to_string(),
@@ -173,7 +207,9 @@ pub fn development_receipt_status(product_slug: &str) -> Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok("inactive".to_string());
         }
-        Err(error) => return Err(error).with_context(|| format!("Failed to read {}", path.display())),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", path.display()))
+        }
     };
     let envelope = serde_json::from_str::<ReceiptEnvelope>(&raw)
         .context("The stored development receipt is invalid JSON")?;
@@ -183,6 +219,19 @@ pub fn development_receipt_status(product_slug: &str) -> Result<String> {
     } else {
         "expired".to_string()
     })
+}
+
+/// Return the last server-reported seat snapshot for a development invitation.
+/// The count is presentation metadata only and never participates in receipt
+/// verification or entitlement decisions.
+pub fn development_seat_counts(product_slug: &str) -> Result<Option<SeatCounts>> {
+    let path = development_seat_counts_path(product_slug)?;
+    match fs::read(&path) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .with_context(|| format!("The cached seat count for {product_slug} is invalid.")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
+    }
 }
 
 /// Keep only receipts for products that the currently connected invitation
@@ -203,16 +252,29 @@ pub fn retain_development_receipts(allowed_products: &[String]) -> Result<()> {
         }
         let filename = entry.file_name();
         let filename = filename.to_string_lossy();
-        let Some(product_slug) = filename.strip_suffix(".development.receipt.json") else {
-            continue;
-        };
+        let (product_slug, is_receipt) =
+            if let Some(product_slug) = filename.strip_suffix(".development.receipt.json") {
+                (product_slug, true)
+            } else if let Some(product_slug) = filename.strip_suffix(".development.seats.json") {
+                (product_slug, false)
+            } else {
+                continue;
+            };
         if valid_product_slug(product_slug).is_err()
-            || allowed_products.iter().any(|allowed| allowed == product_slug)
+            || allowed_products
+                .iter()
+                .any(|allowed| allowed == product_slug)
         {
             continue;
         }
-        fs::remove_file(entry.path())
-            .with_context(|| format!("Failed to clear the {product_slug} development receipt"))?;
+        remove_receipt(&entry.path())
+            .with_context(|| {
+                if is_receipt {
+                    format!("Failed to clear the {product_slug} development receipt")
+                } else {
+                    format!("Failed to clear the {product_slug} development seat snapshot")
+                }
+            })?;
     }
     Ok(())
 }
@@ -220,7 +282,7 @@ pub fn retain_development_receipts(allowed_products: &[String]) -> Result<()> {
 pub async fn activate(key: &str, product_slug: &str) -> Result<AccessOperationResult> {
     let key = credentials::validate_license_key(key)?;
     let product_slug = valid_product_slug(product_slug)?;
-    let response = request_access("/access/activate", key, product_slug).await?;
+    let response = request_access("/access/activate", key, product_slug, None).await?;
     let device_id = device_id()?;
     let records = persist_response(key, &response, &device_id)?;
     Ok(AccessOperationResult {
@@ -246,9 +308,11 @@ pub async fn refresh(_product_slugs: &[String]) -> Result<AccessState> {
     }
     for license_id in ids {
         let key = if license_id == "legacy-hyogen" {
-            credentials::hyogen_license_key()?.ok_or_else(|| anyhow!("The stored Hyogen license key is unavailable."))?
+            credentials::hyogen_license_key()?
+                .ok_or_else(|| anyhow!("The stored Hyogen license key is unavailable."))?
         } else {
-            credentials::license_key(&license_id)?.ok_or_else(|| anyhow!("The stored license key is unavailable."))?
+            credentials::license_key(&license_id)?
+                .ok_or_else(|| anyhow!("The stored license key is unavailable."))?
         };
         let product_slug = if license_id == "legacy-hyogen" {
             HYOGEN_PRODUCT_SLUG.to_string()
@@ -259,7 +323,7 @@ pub async fn refresh(_product_slugs: &[String]) -> Result<AccessState> {
             };
             product_slug.to_string()
         };
-        let response = request_access("/access/refresh", &key, &product_slug).await?;
+        let response = request_access("/access/refresh", &key, &product_slug, Some(3)).await?;
         let _ = persist_response(&key, &response, &device_id)?;
     }
     status()
@@ -282,74 +346,399 @@ pub async fn deactivate(license_id: &str, product_slug: &str) -> Result<AccessSt
     status()
 }
 
+pub async fn reactivate(license_id: &str, product_slug: &str) -> Result<AccessState> {
+    let product_slug = valid_product_slug(product_slug)?;
+    let key = if license_id == "legacy-hyogen" {
+        credentials::hyogen_license_key()?
+            .ok_or_else(|| anyhow!("The stored Hyogen license key is unavailable."))?
+    } else {
+        credentials::license_key(license_id)?
+            .ok_or_else(|| anyhow!("The selected license key is unavailable."))?
+    };
+    reactivate_with_license_key(&key, product_slug).await
+}
+
+pub async fn reactivate_with_key(key: &str, product_slug: &str) -> Result<AccessState> {
+    let key = credentials::validate_license_key(key)?;
+    reactivate_with_license_key(key, product_slug).await
+}
+
+async fn reactivate_with_license_key(key: &str, product_slug: &str) -> Result<AccessState> {
+    let product_slug = valid_product_slug(product_slug)?;
+    let device_id = device_id()?;
+    let response = post_reactivate(
+        &key,
+        &device_id,
+        product_slug,
+        crate::settings::effective_device_name(),
+    )
+    .await?;
+    ensure_single_product_response(&response, product_slug)?;
+    let records = persist_response(&key, &response, &device_id)?;
+    Ok(build_state(device_id, records))
+}
+
 /// Development invitation receipts stay separate from paid access. The
 /// caller supplies the product selected by the build/install context; the
 /// signed product grant and bundle set remain in the development receipt for
 /// the plugin runtime to validate.
 pub async fn activate_development_access(product_slug: &str) -> Result<DevelopmentAccessStatus> {
-    let key = credentials::invitation_token()?.ok_or_else(|| anyhow!("No development invitation is connected."))?;
+    let key = credentials::invitation_token()?
+        .ok_or_else(|| anyhow!("No development invitation is connected."))?;
     let product_slug = valid_product_slug(product_slug)?;
-    let response = request_access("/access/activate", &key, product_slug).await?;
+    let current_device = device_id()?;
+    let receipt_version =
+        has_bound_development_receipt(product_slug, &current_device)?.then_some(3);
+    let response = request_access("/access/activate", &key, product_slug, receipt_version).await?;
     let product = response
         .products
         .iter()
         .find(|product| product.product_slug == product_slug)
         .ok_or_else(|| anyhow!("The development invitation did not cover this product."))?;
-    let envelope = product.receipt.as_ref().ok_or_else(|| anyhow!("The development service returned no receipt."))?;
-    let current_device = device_id()?;
-    let payload = verified_payload(envelope, &current_device, Some(product_slug), None, true, true)?;
-    if !payload.grants.iter().any(|grant| grant == &development_grant(product_slug)) {
-        return Err(anyhow!("The development invitation did not grant access to this product."));
+    if product.status != "active" {
+        return Err(anyhow!(
+            "The development invitation returned {} for this product.",
+            normalize_status(&product.status)
+        ));
+    }
+    let envelope = product
+        .receipt
+        .as_ref()
+        .ok_or_else(|| anyhow!("The development service returned no receipt."))?;
+    let payload = verified_payload(
+        envelope,
+        &current_device,
+        Some(product_slug),
+        None,
+        true,
+        true,
+    )?;
+    if !payload
+        .grants
+        .iter()
+        .any(|grant| grant == &development_grant(product_slug))
+    {
+        return Err(anyhow!(
+            "The development invitation did not grant access to this product."
+        ));
     }
     write_legacy_receipt(envelope, product_slug, true)?;
-    Ok(status_from_payload(payload, &current_device))
+    let seats = product
+        .seats_used
+        .zip(product.seats_allowed)
+        .map(|(used, allowed)| SeatCounts { used, allowed });
+    if let Some(seats) = seats.as_ref() {
+        let _ = write_development_seat_counts(product_slug, seats);
+    }
+    Ok(status_from_payload(
+        payload,
+        &current_device,
+        seats,
+    ))
 }
 
-async fn request_access(path: &str, key: &str, product_slug: &str) -> Result<AccessResponse> {
+/// Refresh an already-bound invitation receipt and return the server's seat
+/// snapshot without activating a new device.
+pub async fn refresh_development_access(product_slug: &str) -> Result<DevelopmentAccessStatus> {
+    let key = credentials::invitation_token()?
+        .ok_or_else(|| anyhow!("No development invitation is connected."))?;
+    let product_slug = valid_product_slug(product_slug)?;
+    let current_device = device_id()?;
+    if !has_bound_development_receipt(product_slug, &current_device)? {
+        // A local receipt can outlive its server-side activation (for example,
+        // after reinstalling the manager or restoring its data). Re-activate
+        // this same device so the server can restore the receipt and return
+        // current seat counts. The server treats activation for an existing
+        // device as idempotent.
+        return activate_development_access(product_slug).await;
+    }
+    let response = request_access("/access/refresh", &key, product_slug, Some(3)).await?;
+    let product = response
+        .products
+        .iter()
+        .find(|product| product.product_slug == product_slug)
+        .ok_or_else(|| anyhow!("The development invitation did not cover this product."))?;
+    if normalize_status(&product.status) == "not_activated" {
+        return activate_development_access(product_slug).await;
+    }
+    if product.status != "active" {
+        return Err(anyhow!(
+            "The development invitation returned {} for this product.",
+            normalize_status(&product.status)
+        ));
+    }
+    let envelope = product
+        .receipt
+        .as_ref()
+        .ok_or_else(|| anyhow!("The development service returned no receipt."))?;
+    let payload = verified_payload(
+        envelope,
+        &current_device,
+        Some(product_slug),
+        None,
+        true,
+        true,
+    )?;
+    if !payload
+        .grants
+        .iter()
+        .any(|grant| grant == &development_grant(product_slug))
+    {
+        return Err(anyhow!(
+            "The development invitation did not grant access to this product."
+        ));
+    }
+    write_legacy_receipt(envelope, product_slug, true)?;
+    let seats = product
+        .seats_used
+        .zip(product.seats_allowed)
+        .map(|(used, allowed)| SeatCounts { used, allowed });
+    if let Some(seats) = seats.as_ref() {
+        let _ = write_development_seat_counts(product_slug, seats);
+    }
+    Ok(status_from_payload(
+        payload,
+        &current_device,
+        seats,
+    ))
+}
+
+pub async fn reactivate_development_access(product_slug: &str) -> Result<DevelopmentAccessStatus> {
+    let key = credentials::invitation_token()?
+        .ok_or_else(|| anyhow!("No development invitation is connected."))?;
+    let product_slug = valid_product_slug(product_slug)?;
+    let current_device = device_id()?;
+    let response = post_reactivate(
+        &key,
+        &current_device,
+        product_slug,
+        crate::settings::effective_device_name(),
+    )
+    .await?;
+    ensure_single_product_response(&response, product_slug)?;
+    let product = response
+        .products
+        .iter()
+        .find(|product| product.product_slug == product_slug)
+        .ok_or_else(|| anyhow!("The development invitation did not cover this product."))?;
+    if product.status != "active" {
+        return Err(anyhow!(
+            "The development invitation returned {} for this product.",
+            normalize_status(&product.status)
+        ));
+    }
+    let envelope = product
+        .receipt
+        .as_ref()
+        .ok_or_else(|| anyhow!("The development service returned no receipt."))?;
+    let payload = verified_payload(
+        envelope,
+        &current_device,
+        Some(product_slug),
+        None,
+        true,
+        true,
+    )?;
+    if !payload
+        .grants
+        .iter()
+        .any(|grant| grant == &development_grant(product_slug))
+    {
+        return Err(anyhow!(
+            "The development invitation did not grant access to this product."
+        ));
+    }
+    write_legacy_receipt(envelope, product_slug, true)?;
+    let seats = product
+        .seats_used
+        .zip(product.seats_allowed)
+        .map(|(used, allowed)| SeatCounts { used, allowed });
+    if let Some(seats) = seats.as_ref() {
+        let _ = write_development_seat_counts(product_slug, seats);
+    }
+    Ok(status_from_payload(
+        payload,
+        &current_device,
+        seats,
+    ))
+}
+
+async fn request_access(
+    path: &str,
+    key: &str,
+    product_slug: &str,
+    receipt_version: Option<u32>,
+) -> Result<AccessResponse> {
     let device_id = device_id()?;
-    let client = Client::builder().timeout(std::time::Duration::from_secs(20)).build().context("Unable to prepare the access service connection")?;
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .context("Unable to prepare the access service connection")?;
     let response = client
         .post(format!("{ACCESS_API_BASE}{path}"))
-        .json(&AccessRequest { key, device_id: &device_id, product_slug })
+        .json(&AccessRequest {
+            include_seat_counts: true,
+            key,
+            device_id: &device_id,
+            product_slug,
+            device_name: crate::settings::effective_device_name(),
+            receipt_version,
+        })
         .send()
         .await
         .context("The access service could not be reached")?;
     if !response.status().is_success() {
         let status = response.status().as_u16();
-        let code = response.json::<serde_json::Value>().await.ok().and_then(|body| body.get("code").and_then(serde_json::Value::as_str).map(str::to_owned));
+        let code = response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|body| {
+                body.get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
         let suffix = code.map(|value| format!(" ({value})")).unwrap_or_default();
-        return Err(anyhow!("The access service rejected the request with HTTP {status}{suffix}."));
+        return Err(anyhow!(
+            "The access service rejected the request with HTTP {status}{suffix}."
+        ));
     }
-    response.json::<AccessResponse>().await.context("The access service returned an invalid product access response")
+    response
+        .json::<AccessResponse>()
+        .await
+        .context("The access service returned an invalid product access response")
 }
 
 async fn post_deactivate(key: &str, device_id: &str, product_slug: &str) -> Result<()> {
-    let client = Client::builder().timeout(std::time::Duration::from_secs(20)).build().context("Unable to prepare the access service connection")?;
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .context("Unable to prepare the access service connection")?;
     let response = client
         .post(format!("{ACCESS_API_BASE}/access/deactivate"))
-        .json(&AccessRequest { key, device_id, product_slug })
+        .json(&AccessRequest {
+            include_seat_counts: true,
+            key,
+            device_id,
+            product_slug,
+            device_name: None,
+            receipt_version: None,
+        })
         .send()
         .await
         .context("The access service could not be reached")?;
-    if response.status().is_success() { return Ok(()); }
+    if response.status().is_success() {
+        return Ok(());
+    }
     let status = response.status().as_u16();
-    let code = response.json::<serde_json::Value>().await.ok().and_then(|body| body.get("code").and_then(serde_json::Value::as_str).map(str::to_owned));
+    let code = response
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|body| {
+            body.get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
     let suffix = code.map(|value| format!(" ({value})")).unwrap_or_default();
-    Err(anyhow!("The access service rejected the request with HTTP {status}{suffix}."))
+    Err(anyhow!(
+        "The access service rejected the request with HTTP {status}{suffix}."
+    ))
 }
 
-fn persist_response(key: &str, response: &AccessResponse, device_id: &str) -> Result<Vec<VerifiedStoredProduct>> {
+async fn post_reactivate(
+    key: &str,
+    device_id: &str,
+    product_slug: &str,
+    device_name: Option<String>,
+) -> Result<AccessResponse> {
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .context("Unable to prepare the access service connection")?;
+    post_reactivate_at(
+        &client,
+        &ACCESS_API_BASE,
+        key,
+        device_id,
+        product_slug,
+        device_name,
+    )
+    .await
+}
+
+async fn post_reactivate_at(
+    client: &Client,
+    base_url: &str,
+    key: &str,
+    device_id: &str,
+    product_slug: &str,
+    device_name: Option<String>,
+) -> Result<AccessResponse> {
+    let response = client
+        .post(format!("{base_url}/access/reactivate"))
+        .json(&ReactivateRequest {
+            include_seat_counts: true,
+            key,
+            device_id,
+            product_slug,
+            receipt_version: 3,
+            device_name,
+        })
+        .send()
+        .await
+        .context("The access service could not be reached")?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let code = response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|body| {
+                body.get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+        let suffix = code.map(|value| format!(" ({value})")).unwrap_or_default();
+        return Err(anyhow!(
+            "The access service rejected the request with HTTP {status}{suffix}."
+        ));
+    }
+    response
+        .json::<AccessResponse>()
+        .await
+        .context("The access service returned an invalid product access response")
+}
+
+fn persist_response(
+    key: &str,
+    response: &AccessResponse,
+    device_id: &str,
+) -> Result<Vec<VerifiedStoredProduct>> {
     let license_id = response.license_id.as_string();
     let license_id = credentials::validate_license_id(&license_id)?;
     for product in &response.products {
         let product_slug = valid_product_slug(&product.product_slug)?;
+        if product.receipt.is_none()
+            && matches!(
+                product.status.as_str(),
+                "awaiting_reactivation"
+                    | "upgrade_required"
+                    | "reactivation_required"
+                    | "not_activated"
+            )
+            && has_bound_receipt(license_id, product_slug, device_id)?
+        {
+            continue;
+        }
         let status = if product.status == "active" && product.receipt.is_none() {
             "invalid".to_string()
         } else {
             normalize_status(&product.status)
         };
         if let Some(receipt) = &product.receipt {
-            verified_payload(receipt, device_id, Some(product_slug), None, false, false).with_context(|| format!("The {product_slug} receipt could not be verified"))?;
+            verified_payload(receipt, device_id, Some(product_slug), None, false, false)
+                .with_context(|| format!("The {product_slug} receipt could not be verified"))?;
         }
         write_stored_product(&StoredProductAccess {
             license_id: license_id.to_owned(),
@@ -358,6 +747,10 @@ fn persist_response(key: &str, response: &AccessResponse, device_id: &str) -> Re
             status,
             expires_at: product.expires_at,
             receipt: product.receipt.clone(),
+            seats: product.seats_used.zip(product.seats_allowed).map(|(used, allowed)| SeatCounts {
+                used,
+                allowed,
+            }),
         })?;
     }
     credentials::store_license_key(license_id, key)?;
@@ -366,23 +759,50 @@ fn persist_response(key: &str, response: &AccessResponse, device_id: &str) -> Re
 
 fn read_stored_records(device_id: &str) -> Result<Vec<VerifiedStoredProduct>> {
     let dir = product_access_dir()?;
-    if !dir.exists() { return Ok(Vec::new()); }
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
     let mut records = Vec::new();
     for entry in fs::read_dir(&dir).with_context(|| format!("Failed to read {}", dir.display()))? {
         let path = entry?.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("json") { continue; }
-        let raw = match fs::read_to_string(&path) { Ok(raw) => raw, Err(_) => continue };
-        let mut stored = match serde_json::from_str::<StoredProductAccess>(&raw) { Ok(stored) => stored, Err(_) => continue };
-        if credentials::validate_license_id(&stored.license_id).is_err() || valid_product_slug(&stored.product_slug).is_err() { continue; }
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(_) => continue,
+        };
+        let mut stored = match serde_json::from_str::<StoredProductAccess>(&raw) {
+            Ok(stored) => stored,
+            Err(_) => continue,
+        };
+        if credentials::validate_license_id(&stored.license_id).is_err()
+            || valid_product_slug(&stored.product_slug).is_err()
+        {
+            continue;
+        }
         let mut message = None;
         if let Some(receipt) = &stored.receipt {
-            match verified_payload(receipt, device_id, Some(&stored.product_slug), None, true, false) {
+            match verified_payload(
+                receipt,
+                device_id,
+                Some(&stored.product_slug),
+                None,
+                true,
+                false,
+            ) {
                 Ok(payload) => {
                     stored.expires_at = Some(payload.expires_at);
-                    if payload.expires_at <= unix_now()? { stored.status = "expired".to_string(); }
-                    else if stored.status == "expired" { stored.status = "active".to_string(); }
+                    if payload.expires_at <= unix_now()? {
+                        stored.status = "expired".to_string();
+                    } else if stored.status == "expired" {
+                        stored.status = "active".to_string();
+                    }
                 }
-                Err(error) => { stored.status = "invalid".to_string(); message = Some(error.to_string()); }
+                Err(error) => {
+                    stored.status = "invalid".to_string();
+                    message = Some(error.to_string());
+                }
             }
         }
         records.push(VerifiedStoredProduct { stored, message });
@@ -418,63 +838,220 @@ fn stored_product_slugs(license_id: &str) -> Result<Vec<String>> {
     Ok(products)
 }
 
+fn has_bound_receipt(license_id: &str, product_slug: &str, device_id: &str) -> Result<bool> {
+    let path = stored_product_metadata_path(license_id, product_slug)?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("Failed to inspect the stored product receipt"),
+    };
+    let stored: StoredProductAccess =
+        serde_json::from_str(&raw).context("The stored product access record is invalid")?;
+    let Some(envelope) = stored.receipt else {
+        return Ok(false);
+    };
+    Ok(verified_payload(&envelope, device_id, Some(product_slug), None, true, false)?.version == 3)
+}
+
+fn has_bound_development_receipt(product_slug: &str, device_id: &str) -> Result<bool> {
+    let path = legacy_receipt_path(product_slug, true)?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("Failed to inspect the stored invitation receipt"),
+    };
+    let envelope: ReceiptEnvelope =
+        serde_json::from_str(&raw).context("The stored invitation receipt is invalid JSON")?;
+    Ok(verified_payload(&envelope, device_id, Some(product_slug), None, true, true)?.version == 3)
+}
+
 fn covered_product_for_refresh(products: &[String]) -> Option<&str> {
     products.first().map(String::as_str)
 }
 
 fn build_state(device_id: String, records: Vec<VerifiedStoredProduct>) -> AccessState {
     let mut products = std::collections::BTreeMap::<String, Vec<VerifiedStoredProduct>>::new();
-    for record in records { products.entry(record.stored.product_slug.clone()).or_default().push(record); }
+    for record in records {
+        products
+            .entry(record.stored.product_slug.clone())
+            .or_default()
+            .push(record);
+    }
     AccessState {
         device_id,
-        products: products.into_iter().map(|(product_slug, records)| {
-            let status = records.iter().map(|record| record.stored.status.as_str()).max_by_key(|status| status_rank(status)).unwrap_or("not_activated").to_string();
-            let expires_at = records.iter().filter_map(|record| record.stored.expires_at).max();
-            let message = records.iter().find_map(|record| record.message.clone());
-            let licenses = records.into_iter().map(|record| LicenseSourceStatus {
-                license_id: record.stored.license_id.clone(),
-                email: record.stored.email,
-                status: record.stored.status,
-                expires_at: record.stored.expires_at,
-                key_available: record.stored.license_id == "legacy-hyogen" || credentials::license_key(&record.stored.license_id).ok().flatten().is_some(),
-            }).collect();
-            AccessProductStatus { product_slug, status, expires_at, licenses, message }
-        }).collect(),
+        products: products
+            .into_iter()
+            .map(|(product_slug, records)| {
+                let status = records
+                    .iter()
+                    .map(|record| record.stored.status.as_str())
+                    .max_by_key(|status| status_rank(status))
+                    .unwrap_or("not_activated")
+                    .to_string();
+                let expires_at = records
+                    .iter()
+                    .filter_map(|record| record.stored.expires_at)
+                    .max();
+                let message = records.iter().find_map(|record| record.message.clone());
+                let licenses = records
+                    .into_iter()
+                    .map(|record| LicenseSourceStatus {
+                        seats: record.stored.seats.clone(),
+                        license_id: record.stored.license_id.clone(),
+                        email: record.stored.email,
+                        status: record.stored.status,
+                        expires_at: record.stored.expires_at,
+                        key_available: record.stored.license_id == "legacy-hyogen"
+                            || credentials::license_key(&record.stored.license_id)
+                                .ok()
+                                .flatten()
+                                .is_some(),
+                    })
+                    .collect();
+                AccessProductStatus {
+                    product_slug,
+                    status,
+                    expires_at,
+                    licenses,
+                    message,
+                }
+            })
+            .collect(),
     }
 }
 
 fn status_rank(status: &str) -> u8 {
-    match status { "active" => 6, "expired" => 5, "device_limit_reached" => 4, "revoked" => 3, "invalid" => 2, _ => 1 }
+    match status {
+        "active" => 8,
+        "expired" => 7,
+        "upgrade_required" => 6,
+        "device_limit_reached" => 5,
+        "awaiting_reactivation" => 4,
+        "device_revoked" | "revoked" => 3,
+        "invalid" => 2,
+        "not_activated" => 1,
+        _ => 0,
+    }
 }
 
 fn normalize_status(status: &str) -> String {
-    match status { "active" | "device_limit_reached" | "expired" | "revoked" => status.to_string(), _ => "unknown".to_string() }
+    match status {
+        "reactivation_required" => "upgrade_required".to_string(),
+        "active"
+        | "device_limit_reached"
+        | "expired"
+        | "revoked"
+        | "device_revoked"
+        | "awaiting_reactivation"
+        | "upgrade_required"
+        | "not_activated" => status.to_string(),
+        _ => "unknown".to_string(),
+    }
 }
 
-fn verified_payload(envelope: &ReceiptEnvelope, device_id: &str, expected_product: Option<&str>, expected_bundle: Option<&str>, allow_expired: bool, development: bool) -> Result<ReceiptPayload> {
+fn ensure_single_product_response(response: &AccessResponse, product_slug: &str) -> Result<()> {
+    if response.products.len() != 1 || response.products[0].product_slug != product_slug {
+        return Err(anyhow!(
+            "The access service returned a different product set than requested."
+        ));
+    }
+    Ok(())
+}
+
+fn verified_payload(
+    envelope: &ReceiptEnvelope,
+    device_id: &str,
+    expected_product: Option<&str>,
+    expected_bundle: Option<&str>,
+    allow_expired: bool,
+    development: bool,
+) -> Result<ReceiptPayload> {
     let payload = verify_envelope(envelope)?;
+    if !matches!(payload.version, 1 | 2 | 3) {
+        return Err(anyhow!("The receipt version is not supported."));
+    }
+    if payload.version == 3
+        && !payload
+            .activation_ref
+            .as_deref()
+            .is_some_and(valid_activation_ref)
+    {
+        return Err(anyhow!(
+            "The version 3 receipt activation reference is invalid."
+        ));
+    }
+    if payload.version == 3 && development && payload.development_bundles.is_none() {
+        return Err(anyhow!(
+            "The version 3 invitation receipt bundle list is missing."
+        ));
+    }
     let expected_product = expected_product.unwrap_or(HYOGEN_PRODUCT_SLUG);
-    if valid_product_slug(expected_product).is_err() || valid_product_slug(&payload.product_slug).is_err() { return Err(anyhow!("The receipt product identifier is invalid.")); }
-    if payload.product_slug != expected_product { return Err(anyhow!("The receipt is for a different product.")); }
-    if payload.device_id != device_id { return Err(anyhow!("The receipt belongs to a different device.")); }
+    if valid_product_slug(expected_product).is_err()
+        || valid_product_slug(&payload.product_slug).is_err()
+    {
+        return Err(anyhow!("The receipt product identifier is invalid."));
+    }
+    if payload.product_slug != expected_product {
+        return Err(anyhow!("The receipt is for a different product."));
+    }
+    if payload.device_id != device_id {
+        return Err(anyhow!("The receipt belongs to a different device."));
+    }
     if development {
-        if !has_development_access(&payload, expected_product) { return Err(anyhow!("The development receipt payload is invalid.")); }
-        if let Some(expected_bundle) = expected_bundle {
-            let matches = payload.development_bundles.as_ref().is_some_and(|bundles| bundles.iter().any(|bundle| bundle == expected_bundle)) || payload.development_bundle.as_deref() == Some(expected_bundle);
-            if !matches { return Err(anyhow!("The receipt is not bound to the requested development bundle.")); }
+        if !has_development_access(&payload, expected_product) {
+            return Err(anyhow!("The development receipt payload is invalid."));
         }
-    } else if payload.development_bundle.is_some() || payload.development_bundles.is_some() { return Err(anyhow!("The product license receipt payload is invalid.")); }
-    if payload.issued_at > payload.expires_at { return Err(anyhow!("The receipt payload is invalid.")); }
-    if !allow_expired && payload.expires_at <= unix_now()? { return Err(anyhow!("The license receipt has expired.")); }
+        if let Some(expected_bundle) = expected_bundle {
+            let matches = payload
+                .development_bundles
+                .as_ref()
+                .is_some_and(|bundles| bundles.iter().any(|bundle| bundle == expected_bundle))
+                || payload.development_bundle.as_deref() == Some(expected_bundle);
+            if !matches {
+                return Err(anyhow!(
+                    "The receipt is not bound to the requested development bundle."
+                ));
+            }
+        }
+    } else if payload.development_bundle.is_some() || payload.development_bundles.is_some() {
+        return Err(anyhow!("The product license receipt payload is invalid."));
+    }
+    if payload.issued_at > payload.expires_at {
+        return Err(anyhow!("The receipt payload is invalid."));
+    }
+    if !allow_expired && payload.expires_at <= unix_now()? {
+        return Err(anyhow!("The license receipt has expired."));
+    }
     Ok(payload)
+}
+
+fn valid_activation_ref(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn verify_envelope(envelope: &ReceiptEnvelope) -> Result<ReceiptPayload> {
     let verifying_key = pinned_verifying_key()?;
-    let payload_bytes = URL_SAFE_NO_PAD.decode(&envelope.payload).context("The receipt payload encoding is invalid")?;
-    let signature_bytes = URL_SAFE_NO_PAD.decode(&envelope.signature).context("The receipt signature encoding is invalid")?;
-    let signature = Signature::from_slice(&signature_bytes).map_err(|_| anyhow!("The receipt signature has the wrong length"))?;
-    verifying_key.verify(&payload_bytes, &signature).map_err(|_| anyhow!("The receipt signature is invalid"))?;
+    verify_envelope_with_key(envelope, &verifying_key)
+}
+
+fn verify_envelope_with_key(
+    envelope: &ReceiptEnvelope,
+    verifying_key: &VerifyingKey,
+) -> Result<ReceiptPayload> {
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(&envelope.payload)
+        .context("The receipt payload encoding is invalid")?;
+    let signature_bytes = URL_SAFE_NO_PAD
+        .decode(&envelope.signature)
+        .context("The receipt signature encoding is invalid")?;
+    let signature = Signature::from_slice(&signature_bytes)
+        .map_err(|_| anyhow!("The receipt signature has the wrong length"))?;
+    verifying_key
+        .verify(&payload_bytes, &signature)
+        .map_err(|_| anyhow!("The receipt signature is invalid"))?;
     serde_json::from_slice(&payload_bytes).context("The receipt payload JSON is invalid")
 }
 
@@ -485,11 +1062,16 @@ fn pinned_verifying_key() -> Result<VerifyingKey> {
     VerifyingKey::from_bytes(&bytes).map_err(|_| anyhow!("The pinned access public key is invalid"))
 }
 
-fn status_from_payload(payload: ReceiptPayload, device_id: &str) -> DevelopmentAccessStatus {
+fn status_from_payload(
+    payload: ReceiptPayload,
+    device_id: &str,
+    seats: Option<SeatCounts>,
+) -> DevelopmentAccessStatus {
     DevelopmentAccessStatus {
         product_slug: payload.product_slug,
         status: if payload.expires_at > unix_now().unwrap_or_default() { "active".to_string() } else { "expired".to_string() },
         device_id: device_id.to_owned(),
+        seats,
         expires_at: Some(payload.expires_at),
         development_bundle: payload.development_bundle,
         development_bundles: payload.development_bundles.unwrap_or_default(),
@@ -500,9 +1082,13 @@ fn status_from_payload(payload: ReceiptPayload, device_id: &str) -> DevelopmentA
 
 fn read_legacy_hyogen_receipt(device_id: &str, development: bool) -> Result<Option<LegacyReceipt>> {
     let path = legacy_receipt_path(HYOGEN_PRODUCT_SLUG, development)?;
-    if !path.exists() { return Ok(None); }
-    let raw = fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let envelope = serde_json::from_str::<ReceiptEnvelope>(&raw).context("The stored Hyogen receipt is invalid JSON")?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw =
+        fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let envelope = serde_json::from_str::<ReceiptEnvelope>(&raw)
+        .context("The stored Hyogen receipt is invalid JSON")?;
     let payload = verified_payload(
         &envelope,
         device_id,
@@ -511,18 +1097,31 @@ fn read_legacy_hyogen_receipt(device_id: &str, development: bool) -> Result<Opti
         true,
         development,
     )?;
-    Ok(Some(LegacyReceipt { envelope, expires_at: payload.expires_at }))
+    Ok(Some(LegacyReceipt {
+        envelope,
+        expires_at: payload.expires_at,
+    }))
 }
 
-struct LegacyReceipt { envelope: ReceiptEnvelope, expires_at: i64 }
+struct LegacyReceipt {
+    envelope: ReceiptEnvelope,
+    expires_at: i64,
+}
 
-fn write_legacy_receipt(envelope: &ReceiptEnvelope, product_slug: &str, development: bool) -> Result<()> {
+fn write_legacy_receipt(
+    envelope: &ReceiptEnvelope,
+    product_slug: &str,
+    development: bool,
+) -> Result<()> {
     let path = legacy_receipt_path(product_slug, development)?;
     atomic_write(&path, &serde_json::to_vec_pretty(envelope)?)
 }
 
 fn remove_legacy_hyogen_receipt(development: bool) -> Result<()> {
-    match fs::remove_file(legacy_receipt_path(HYOGEN_PRODUCT_SLUG, development)?) {
+    if development {
+        remove_development_seat_counts(HYOGEN_PRODUCT_SLUG)?;
+    }
+    match remove_receipt(&legacy_receipt_path(HYOGEN_PRODUCT_SLUG, development)?) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("Failed to remove the legacy Hyogen receipt"),
@@ -536,10 +1135,15 @@ fn write_stored_product(stored: &StoredProductAccess) -> Result<()> {
         let receipt_path = stored_product_receipt_path(&stored.license_id, &stored.product_slug)?;
         atomic_write(&receipt_path, &serde_json::to_vec_pretty(receipt)?)?;
     } else {
-        match fs::remove_file(stored_product_receipt_path(&stored.license_id, &stored.product_slug)?) {
+        match remove_receipt(&stored_product_receipt_path(
+            &stored.license_id,
+            &stored.product_slug,
+        )?) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Failed to remove the stale product access receipt"),
+            Err(error) => {
+                return Err(error).context("Failed to remove the stale product access receipt")
+            }
         }
     }
     Ok(())
@@ -551,7 +1155,7 @@ fn remove_stored_product(license_id: &str, product_slug: &str) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("Failed to remove the product access record"),
     }?;
-    match fs::remove_file(stored_product_receipt_path(license_id, product_slug)?) {
+    match remove_receipt(&stored_product_receipt_path(license_id, product_slug)?) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("Failed to remove the product access receipt"),
@@ -567,6 +1171,27 @@ fn product_access_dir() -> Result<PathBuf> { Ok(access_dir()?.join("products")) 
 fn legacy_receipt_path(product_slug: &str, development: bool) -> Result<PathBuf> {
     valid_product_slug(product_slug)?;
     Ok(access_dir()?.join(if development { format!("{product_slug}.development.receipt.json") } else { format!("{product_slug}.receipt.json") }))
+}
+
+fn development_seat_counts_path(product_slug: &str) -> Result<PathBuf> {
+    valid_product_slug(product_slug)?;
+    Ok(access_dir()?.join(format!("{product_slug}.development.seats.json")))
+}
+
+fn write_development_seat_counts(product_slug: &str, seats: &SeatCounts) -> Result<()> {
+    atomic_write(
+        &development_seat_counts_path(product_slug)?,
+        &serde_json::to_vec(seats)?,
+    )
+    .context("Failed to save the invitation seat snapshot")
+}
+
+fn remove_development_seat_counts(product_slug: &str) -> Result<()> {
+    match remove_receipt(&development_seat_counts_path(product_slug)?) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Failed to remove the invitation seat snapshot"),
+    }
 }
 
 fn stored_product_metadata_path(license_id: &str, product_slug: &str) -> Result<PathBuf> {
@@ -586,7 +1211,14 @@ fn stored_product_receipt_path(license_id: &str, product_slug: &str) -> Result<P
 
 fn valid_product_slug(product_slug: &str) -> Result<&str> {
     let product_slug = product_slug.trim();
-    if product_slug.is_empty() || product_slug.len() > 100 || !product_slug.bytes().enumerate().all(|(index, byte)| byte.is_ascii_lowercase() || byte.is_ascii_digit() || (index > 0 && byte == b'-')) { return Err(anyhow!("The product identifier is invalid.")); }
+    if product_slug.is_empty()
+        || product_slug.len() > 100
+        || !product_slug.bytes().enumerate().all(|(index, byte)| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || (index > 0 && byte == b'-')
+        })
+    {
+        return Err(anyhow!("The product identifier is invalid."));
+    }
     Ok(product_slug)
 }
 
@@ -613,6 +1245,11 @@ fn unix_now() -> Result<i64> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let _receipt_lock = if path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".receipt.json")) {
+        Some(lock_receipt(path)?)
+    } else {
+        None
+    };
     let parent = path.parent().ok_or_else(|| anyhow!("The access path has no parent directory"))?;
     fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
     let temp_path = parent.join(format!(".{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), Uuid::new_v4()));
@@ -624,6 +1261,25 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_replace(&temp_path, path)
 }
 
+// The persistent sidecar is shared with the OFX workers. Never unlink it:
+// removing it could let two processes lock different files for the same receipt.
+fn lock_receipt(path: &Path) -> std::io::Result<File> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let lock_path = PathBuf::from(name);
+    let parent = lock_path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing receipt directory"))?;
+    fs::create_dir_all(parent)?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
+    set_user_only_permissions(&file).map_err(std::io::Error::other)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn remove_receipt(path: &Path) -> std::io::Result<()> {
+    let _lock = lock_receipt(path)?;
+    fs::remove_file(path)
+}
+
 fn set_user_only_permissions(file: &File) -> Result<()> {
     let _ = file;
     #[cfg(unix)]
@@ -632,12 +1288,17 @@ fn set_user_only_permissions(file: &File) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(temp_path: &Path, path: &Path) -> Result<()> { fs::rename(temp_path, path).with_context(|| format!("Failed to atomically write {}", path.display())) }
+fn atomic_replace(temp_path: &Path, path: &Path) -> Result<()> {
+    fs::rename(temp_path, path)
+        .with_context(|| format!("Failed to atomically write {}", path.display()))
+}
 
 #[cfg(windows)]
 fn atomic_replace(temp_path: &Path, path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
 
     let source: Vec<u16> = temp_path.as_os_str().encode_wide().chain(Some(0)).collect();
     let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -673,10 +1334,86 @@ mod tests {
         assert!(status_rank("expired") > status_rank("device_limit_reached"));
     }
     #[test]
+    fn seat_metadata_accepts_legacy_and_unlimited_responses() {
+        let legacy: ProductResponse = serde_json::from_value(serde_json::json!({
+            "product_slug": "hyogen", "status": "active"
+        })).unwrap();
+        assert_eq!(legacy.seats_used, None);
+        let unlimited: ProductResponse = serde_json::from_value(serde_json::json!({
+            "product_slug": "hyogen", "status": "active",
+            "seats_used": 3, "seats_allowed": null
+        })).unwrap();
+        assert_eq!(unlimited.seats_used, Some(3));
+        assert_eq!(unlimited.seats_allowed, Some(None));
+        let finite: ProductResponse = serde_json::from_value(serde_json::json!({
+            "product_slug": "hyogen", "status": "active",
+            "seats_used": 2, "seats_allowed": 5
+        })).unwrap();
+        assert_eq!(finite.seats_used, Some(2));
+        assert_eq!(finite.seats_allowed, Some(Some(5)));
+    }
+
+    #[test]
     fn request_shape_includes_product_scope() {
-        let body = serde_json::to_value(AccessRequest { key: "key", device_id: "device", product_slug: "hyogen" }).unwrap();
+        let body = serde_json::to_value(AccessRequest {
+            include_seat_counts: true,
+            key: "key",
+            device_id: "device",
+            product_slug: "hyogen",
+            device_name: None,
+            receipt_version: None,
+        })
+        .unwrap();
         assert_eq!(body["product_slug"], "hyogen");
         assert_eq!(body["device_id"], "device");
+        assert!(body.get("receipt_version").is_none());
+        let reactivate = serde_json::to_value(ReactivateRequest {
+            include_seat_counts: true,
+            key: "key",
+            device_id: "device",
+            product_slug: "hyogen",
+            receipt_version: 3,
+            device_name: None,
+        })
+        .unwrap();
+        assert_eq!(reactivate["receipt_version"], 3);
+    }
+
+    #[test]
+    fn access_request_device_name_serializes_as_optional_snake_case() {
+        let request = AccessRequest {
+            include_seat_counts: true,
+            key: "key",
+            device_id: "device",
+            product_slug: "hyogen",
+            device_name: Some("Mój komputer 🖥️".to_string()),
+            receipt_version: None,
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["device_name"], "Mój komputer 🖥️");
+        assert!(value.get("deviceName").is_none());
+
+        let empty = serde_json::to_value(AccessRequest {
+            include_seat_counts: true,
+            key: "key",
+            device_id: "device",
+            product_slug: "hyogen",
+            device_name: Some(String::new()),
+            receipt_version: None,
+        })
+        .unwrap();
+        assert_eq!(empty["device_name"], "");
+
+        let legacy = serde_json::to_value(AccessRequest {
+            include_seat_counts: true,
+            key: "key",
+            device_id: "device",
+            product_slug: "hyogen",
+            device_name: None,
+            receipt_version: None,
+        })
+        .unwrap();
+        assert!(legacy.get("device_name").is_none());
     }
 
     #[test]
@@ -696,7 +1433,11 @@ mod tests {
     #[test]
     fn refresh_uses_a_saved_covered_product_instead_of_unrelated_catalog_products() {
         let saved_products = vec!["chromaspace".to_string()];
-        let catalog_products = ["hyogen".to_string(), "chromaspace".to_string(), "lensdiff".to_string()];
+        let catalog_products = [
+            "hyogen".to_string(),
+            "chromaspace".to_string(),
+            "lensdiff".to_string(),
+        ];
         let target = covered_product_for_refresh(&saved_products);
         assert_eq!(target, Some("chromaspace"));
         assert!(catalog_products.iter().any(|product| product == "lensdiff"));
@@ -715,8 +1456,110 @@ mod tests {
             development_bundle: None,
             development_bundles: Some(vec!["com.example.chromaspace.dev".to_string()]),
             grants: vec![development_grant("chromaspace")],
+            activation_ref: None,
         };
         assert!(has_development_access(&payload, "chromaspace"));
         assert!(!has_development_access(&payload, HYOGEN_PRODUCT_SLUG));
+    }
+
+    #[test]
+    fn v3_activation_reference_is_exactly_32_lowercase_hex_characters() {
+        assert!(valid_activation_ref("0123456789abcdef0123456789abcdef"));
+        assert!(!valid_activation_ref("0123456789ABCDEF0123456789ABCDEF"));
+        assert!(!valid_activation_ref("0123456789abcdef0123456789abcde"));
+        assert!(!valid_activation_ref("0123456789abcdef0123456789abcdefg"));
+    }
+
+    #[test]
+    fn reactivation_statuses_are_preserved_and_ranked() {
+        for status in [
+            "device_revoked",
+            "awaiting_reactivation",
+            "upgrade_required",
+            "not_activated",
+        ] {
+            assert_eq!(normalize_status(status), status);
+        }
+        assert_eq!(
+            normalize_status("reactivation_required"),
+            "upgrade_required"
+        );
+        assert!(status_rank("active") > status_rank("upgrade_required"));
+        assert!(status_rank("upgrade_required") > status_rank("awaiting_reactivation"));
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly configured local staging service and ephemeral fixture credentials"]
+    fn staging_reactivation_round_trip() {
+        let base_url =
+            std::env::var("MOAZ_PM_STAGE_BASE_URL").expect("MOAZ_PM_STAGE_BASE_URL must be set");
+        let url = reqwest::Url::parse(&base_url).expect("staging base URL must be valid");
+        assert_eq!(url.scheme(), "http", "staging service must use local HTTP");
+        assert_eq!(
+            url.host_str(),
+            Some("127.0.0.1"),
+            "staging service must use literal IPv4 loopback"
+        );
+        let key = std::env::var("MOAZ_PM_STAGE_KEY").expect("MOAZ_PM_STAGE_KEY must be set");
+        let device_id =
+            std::env::var("MOAZ_PM_STAGE_DEVICE_ID").expect("MOAZ_PM_STAGE_DEVICE_ID must be set");
+        let product_slug = std::env::var("MOAZ_PM_STAGE_PRODUCT_SLUG")
+            .expect("MOAZ_PM_STAGE_PRODUCT_SLUG must be set");
+        let public_key = std::env::var("MOAZ_PM_STAGE_PUBLIC_KEY_BASE64URL")
+            .expect("MOAZ_PM_STAGE_PUBLIC_KEY_BASE64URL must be set");
+        let public_key: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(public_key)
+            .expect("staging public key must be base64url")
+            .try_into()
+            .expect("staging public key must contain 32 bytes");
+        let verifying_key = VerifyingKey::from_bytes(&public_key)
+            .expect("staging public key must be valid Ed25519");
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .expect("staging client must build");
+        let response = tauri::async_runtime::block_on(post_reactivate_at(
+            &client,
+            base_url.trim_end_matches('/'),
+            &key,
+            &device_id,
+            &product_slug,
+            None,
+        ))
+        .expect("local staging reactivate request must succeed");
+        assert_eq!(
+            response.products.len(),
+            1,
+            "reactivation must return one product"
+        );
+        let product = &response.products[0];
+        assert_eq!(product.product_slug, product_slug);
+        assert_eq!(product.status, "active");
+        let envelope = product
+            .receipt
+            .as_ref()
+            .expect("reactivation response must include a receipt");
+        let payload = verify_envelope_with_key(envelope, &verifying_key)
+            .expect("staging receipt signature and payload must validate");
+        assert_eq!(payload.version, 3);
+        assert_eq!(payload.product_slug, product_slug);
+        assert_eq!(payload.device_id, device_id);
+        assert!(payload
+            .activation_ref
+            .as_deref()
+            .is_some_and(valid_activation_ref));
+        // Exercise the same atomic receipt writer used by reactivation without
+        // modifying the operator's installed credentials or access directory.
+        let directory = tempfile::tempdir().expect("isolated receipt directory");
+        let output = std::env::var_os("MOAZ_PM_STAGE_RECEIPT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| directory.path().to_path_buf());
+        let path = output.join(format!("{product_slug}.development.receipt.json"));
+        atomic_write(&path, &serde_json::to_vec_pretty(envelope).unwrap())
+            .expect("persist staging receipt");
+        let stored: ReceiptEnvelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let stored_payload = verify_envelope_with_key(&stored, &verifying_key)
+            .expect("persisted receipt must verify");
+        assert_eq!(stored_payload.activation_ref, payload.activation_ref);
     }
 }

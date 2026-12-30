@@ -2,6 +2,7 @@ mod access;
 mod catalog;
 mod credentials;
 mod development;
+mod device_name;
 mod installer;
 mod invitation_status;
 mod models;
@@ -19,7 +20,10 @@ const MIN_WINDOW_HEIGHT: u32 = 760;
 const STARTUP_WINDOW_MARGIN: i32 = 24;
 
 #[tauri::command]
-async fn dashboard_state(app: AppHandle, operation_id: Option<String>) -> Result<models::DashboardState, String> {
+async fn dashboard_state(
+    app: AppHandle,
+    operation_id: Option<String>,
+) -> Result<models::DashboardState, String> {
     let progress = operation_id.map(|operation_id| {
         operation_progress::OperationProgressReporter::new(app, operation_id, None)
     });
@@ -45,6 +49,25 @@ async fn activate_access(
 }
 
 #[tauri::command]
+fn device_name_settings() -> Result<(Option<String>, Option<String>), String> {
+    let settings = settings::load_settings()
+        .map_err(|error| models::UiError::from_error("settings", &error).to_json_string())?;
+    Ok((settings.device_name, device_name::default_device_name()))
+}
+
+#[tauri::command]
+fn set_device_name(device_name: Option<String>) -> Result<(), String> {
+    if let Some(name) = &device_name {
+        settings::validate_device_name(name)
+            .map_err(|error| models::UiError::from_error("settings", &error).to_json_string())?;
+    }
+    settings::update_settings(|current| {
+        current.device_name = device_name.map(|name| name.trim_matches(' ').to_owned());
+    })
+    .map_err(|error| models::UiError::from_error("settings", &error).to_json_string())
+}
+
+#[tauri::command]
 async fn refresh_access(product_slugs: Vec<String>) -> Result<models::AccessState, String> {
     access::refresh(&product_slugs)
         .await
@@ -57,7 +80,51 @@ async fn activate_development_access(
 ) -> Result<models::DevelopmentAccessStatus, String> {
     access::activate_development_access(product_slug.trim())
         .await
-        .map_err(|error| models::UiError::from_error("development_invitation", &error).to_json_string())
+        .map_err(|error| {
+            models::UiError::from_error("development_invitation", &error).to_json_string()
+        })
+}
+
+#[tauri::command]
+async fn refresh_development_access(
+    product_slug: String,
+) -> Result<models::DevelopmentAccessStatus, String> {
+    access::refresh_development_access(product_slug.trim())
+        .await
+        .map_err(|error| {
+            models::UiError::from_error("development_invitation", &error).to_json_string()
+        })
+}
+
+#[tauri::command]
+async fn reactivate_access(
+    license_id: String,
+    product_slug: String,
+) -> Result<models::AccessState, String> {
+    access::reactivate(license_id.trim(), product_slug.trim())
+        .await
+        .map_err(|error| models::UiError::from_error("license_access", &error).to_json_string())
+}
+
+#[tauri::command]
+async fn reactivate_access_with_key(
+    key: String,
+    product_slug: String,
+) -> Result<models::AccessState, String> {
+    access::reactivate_with_key(key.trim(), product_slug.trim())
+        .await
+        .map_err(|error| models::UiError::from_error("license_access", &error).to_json_string())
+}
+
+#[tauri::command]
+async fn reactivate_development_access(
+    product_slug: String,
+) -> Result<models::DevelopmentAccessStatus, String> {
+    access::reactivate_development_access(product_slug.trim())
+        .await
+        .map_err(|error| {
+            models::UiError::from_error("development_invitation", &error).to_json_string()
+        })
 }
 
 #[tauri::command]
@@ -66,6 +133,15 @@ fn development_receipt_status(product_slug: String) -> Result<String, String> {
         .map_err(|error| {
             models::UiError::from_error("development_receipt_status", &error).to_json_string()
         })
+}
+
+#[tauri::command]
+fn development_seat_counts(
+    product_slug: String,
+) -> Result<Option<models::SeatCounts>, String> {
+    access::development_seat_counts(product_slug.trim()).map_err(|error| {
+        models::UiError::from_error("development_seat_counts", &error).to_json_string()
+    })
 }
 
 #[tauri::command]
@@ -86,26 +162,26 @@ async fn apply_plugin_action(
     target_version: Option<String>,
     operation_id: String,
 ) -> Result<models::PluginOperationResult, String> {
-    installer::apply_plugin_action(&app, &plugin_id, &action, target_version.as_deref(), &operation_id)
-        .await
-        .map_err(|error| models::UiError::from_error("plugin_action", &error).to_json_string())
+    installer::apply_plugin_action(
+        &app,
+        &plugin_id,
+        &action,
+        target_version.as_deref(),
+        &operation_id,
+    )
+    .await
+    .map_err(|error| models::UiError::from_error("plugin_action", &error).to_json_string())
 }
 
 #[tauri::command]
 async fn set_beta_releases_enabled(enabled: bool) -> Result<(), String> {
-    let mut current = settings::load_settings()
-        .map_err(|error| models::UiError::from_error("settings", &error).to_json_string())?;
-    current.beta_releases_enabled = enabled;
-    settings::save_settings(&current)
+    settings::update_settings(|current| current.beta_releases_enabled = enabled)
         .map_err(|error| models::UiError::from_error("settings", &error).to_json_string())
 }
 
 #[tauri::command]
 async fn set_development_builds_enabled(enabled: bool) -> Result<(), String> {
-    let mut current = settings::load_settings()
-        .map_err(|error| models::UiError::from_error("settings", &error).to_json_string())?;
-    current.development_builds_enabled = enabled;
-    settings::save_settings(&current)
+    settings::update_settings(|current| current.development_builds_enabled = enabled)
         .map_err(|error| models::UiError::from_error("settings", &error).to_json_string())
 }
 
@@ -249,10 +325,17 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             dashboard_state,
             access_state,
+            device_name_settings,
+            set_device_name,
             activate_access,
+            reactivate_access,
+            reactivate_access_with_key,
             refresh_access,
             activate_development_access,
+            refresh_development_access,
+            reactivate_development_access,
             development_receipt_status,
+            development_seat_counts,
             deactivate_access,
             apply_plugin_action,
             export_plugin_logs,

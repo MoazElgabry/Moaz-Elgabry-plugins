@@ -192,7 +192,9 @@ pub fn invitation_was_rejected(error: &anyhow::Error) -> bool {
         .chain()
         .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
         .and_then(reqwest::Error::status)
-        .is_some_and(|status| status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN)
+        .is_some_and(|status| {
+            status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
+        })
 }
 
 async fn fetch_catalog(client: &Client, token: &str) -> Result<ValidatedDevelopmentCatalog> {
@@ -219,10 +221,8 @@ fn validate_catalog(catalog: DevelopmentCatalogResponse) -> Result<ValidatedDeve
         );
     }
 
-    let private_plugin_icons = validate_private_plugin_icons(
-        catalog.plugin_icons,
-        catalog.plugin_grants.as_deref(),
-    );
+    let private_plugin_icons =
+        validate_private_plugin_icons(catalog.plugin_icons, catalog.plugin_grants.as_deref());
     let mut validated = ValidatedDevelopmentCatalog {
         email: catalog.email,
         plugin_grants: catalog.plugin_grants,
@@ -300,7 +300,9 @@ fn validate_release(raw: DevelopmentRelease) -> Result<ValidatedDevelopmentRelea
         .map(|bundle| bundle.bundle_identifier.as_str())
         != Some(raw.plugin.bundle_identifier.as_str())
     {
-        bail!("Ignored a development release whose primary bundle metadata did not match the plugin.");
+        bail!(
+            "Ignored a development release whose primary bundle metadata did not match the plugin."
+        );
     }
 
     let mut targets = HashSet::new();
@@ -388,10 +390,9 @@ fn valid_product_slug(slug: &str) -> bool {
     let slug = slug.trim();
     !slug.is_empty()
         && slug.len() <= 100
-        && slug
-            .bytes()
-            .enumerate()
-            .all(|(index, byte)| byte.is_ascii_lowercase() || byte.is_ascii_digit() || (index > 0 && byte == b'-'))
+        && slug.bytes().enumerate().all(|(index, byte)| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || (index > 0 && byte == b'-')
+        })
 }
 
 fn development_bundle_metadata(plugin: &DevelopmentPlugin) -> Vec<AdditionalBundle> {
@@ -559,11 +560,11 @@ async fn require_development_success(
         (
             DevelopmentRequestStage::Ticket,
             Some("rest_forbidden" | "rest_cannot_access" | "rest_cookie_invalid_nonce"),
-        ) => ("PM-DEV-TICKET-WP-REST-DENIED", "wordpress_rest_denied"),
+        ) => ("PM-DEV-TICKET-REST-DENIED", "rest_access_denied"),
         (
             DevelopmentRequestStage::Artifact,
             Some("rest_forbidden" | "rest_cannot_access" | "rest_cookie_invalid_nonce"),
-        ) => ("PM-DEV-DOWNLOAD-WP-REST-DENIED", "wordpress_rest_denied"),
+        ) => ("PM-DEV-DOWNLOAD-REST-DENIED", "rest_access_denied"),
         (DevelopmentRequestStage::Ticket, _)
             if status == StatusCode::FORBIDDEN && !content_type.contains("json") =>
         {
@@ -596,11 +597,9 @@ async fn require_development_success(
             .filter(|value| {
                 !value.is_empty()
                     && value.len() <= 80
-                    && value
-                        .bytes()
-                        .all(|byte| {
-                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
-                        })
+                    && value.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                    })
             })
             .unwrap_or(safe_server_code)
     } else {
@@ -804,7 +803,10 @@ mod tests {
         assert_eq!(catalog.releases.len(), 1);
         assert_eq!(catalog.releases[0].plugin_slug, "bgrade");
         assert_eq!(catalog.releases[0].channel, "private");
-        assert_eq!(catalog.releases[0].release.channel.as_deref(), Some("private"));
+        assert_eq!(
+            catalog.releases[0].release.channel.as_deref(),
+            Some("private")
+        );
 
         let invalid = json.replace("0.1.0", "0.1.0-private.1");
         let raw: DevelopmentCatalogResponse = serde_json::from_str(&invalid).unwrap();

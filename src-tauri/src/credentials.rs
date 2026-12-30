@@ -128,9 +128,10 @@ pub fn validate_license_id(license_id: &str) -> Result<&str> {
     if license_id.is_empty() || license_id.len() > 160 {
         return Err(anyhow!("License identifier format is invalid."));
     }
-    if !license_id.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-    }) {
+    if !license_id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
         return Err(anyhow!("License identifier format is invalid."));
     }
     Ok(license_id)
@@ -141,7 +142,9 @@ pub fn license_key(license_id: &str) -> Result<Option<String>> {
     match license_entry(license_id)?.get_password() {
         Ok(key) => Ok(Some(validate_hyogen_license_key(&key)?.to_owned())),
         Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(error).context("Failed to read a license key from the OS credential store"),
+        Err(error) => {
+            Err(error).context("Failed to read a license key from the OS credential store")
+        }
     }
 }
 
@@ -167,7 +170,8 @@ pub fn forget_license_key(license_id: &str) -> Result<()> {
     match license_entry(license_id)?.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => {}
         Err(error) => {
-            return Err(error).context("Failed to remove the license key from the OS credential store")
+            return Err(error)
+                .context("Failed to remove the license key from the OS credential store")
         }
     }
     let ids = license_ids()?
@@ -214,8 +218,7 @@ fn license_key_entry() -> Result<Entry> {
 
 fn license_entry(license_id: &str) -> Result<Entry> {
     let account = format!("{LICENSE_KEY_PREFIX}{license_id}");
-    Entry::new(CREDENTIAL_SERVICE, &account)
-        .context("Failed to open the license key store")
+    Entry::new(CREDENTIAL_SERVICE, &account).context("Failed to open the license key store")
 }
 
 fn license_index_entry() -> Result<Entry> {
