@@ -138,6 +138,47 @@ struct ReactivateRequest<'a> {
     device_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct DevelopmentBatchProduct<'a> {
+    product_slug: &'a str,
+    action: &'a str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct DevelopmentBatchRequest<'a> {
+    key: &'a str,
+    device_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
+    receipt_version: u32,
+    include_seat_counts: bool,
+    products: Vec<DevelopmentBatchProduct<'a>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevelopmentBatchResponse {
+    results: Vec<DevelopmentBatchResponseItem>,
+    #[serde(default)]
+    timings_ms: Option<crate::models::DevelopmentAccessServerTimings>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevelopmentBatchResponseItem {
+    product_slug: String,
+    ok: bool,
+    #[serde(default)]
+    response: Option<AccessResponse>,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    duration_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredProductAccess {
@@ -490,51 +531,7 @@ pub async fn activate_development_access(product_slug: &str) -> Result<Developme
     let receipt_version =
         has_bound_development_receipt(product_slug, &current_device)?.then_some(3);
     let response = request_access("/access/activate", &key, product_slug, receipt_version).await?;
-    let product = response
-        .products
-        .iter()
-        .find(|product| product.product_slug == product_slug)
-        .ok_or_else(|| anyhow!("The development invitation did not cover this product."))?;
-    if product.status != "active" {
-        return Err(anyhow!(
-            "The development invitation returned {} for this product.",
-            normalize_status(&product.status)
-        ));
-    }
-    let envelope = product
-        .receipt
-        .as_ref()
-        .ok_or_else(|| anyhow!("The development service returned no receipt."))?;
-    let payload = verified_payload(
-        envelope,
-        &current_device,
-        Some(product_slug),
-        None,
-        true,
-        true,
-    )?;
-    if !payload
-        .grants
-        .iter()
-        .any(|grant| grant == &development_grant(product_slug))
-    {
-        return Err(anyhow!(
-            "The development invitation did not grant access to this product."
-        ));
-    }
-    write_legacy_receipt(envelope, product_slug, true)?;
-    let seats = product
-        .seats_used
-        .zip(product.seats_allowed)
-        .map(|(used, allowed)| SeatCounts { used, allowed });
-    if let Some(seats) = seats.as_ref() {
-        let _ = write_development_seat_counts(product_slug, seats);
-    }
-    Ok(status_from_payload(
-        payload,
-        &current_device,
-        seats,
-    ))
+    accept_development_response(&response, &current_device, product_slug)
 }
 
 /// Refresh an already-bound invitation receipt and return the server's seat
@@ -561,46 +558,185 @@ pub async fn refresh_development_access(product_slug: &str) -> Result<Developmen
     if normalize_status(&product.status) == "not_activated" {
         return activate_development_access(product_slug).await;
     }
-    if product.status != "active" {
-        return Err(anyhow!(
-            "The development invitation returned {} for this product.",
-            normalize_status(&product.status)
-        ));
+    accept_development_response(&response, &current_device, product_slug)
+}
+
+/// Refresh or activate the catalog's already-classified invitation products
+/// in one request. Item failures are isolated so a failed product never
+/// replaces its previously verified local receipt.
+pub async fn refresh_development_access_batch(
+    products: &[(String, bool)],
+) -> Result<crate::models::DevelopmentAccessBatchResult> {
+    let total_started = std::time::Instant::now();
+    if products.is_empty() {
+        return Ok(crate::models::DevelopmentAccessBatchResult {
+            results: Vec::new(), network_wall_ms: 0, total_ms: 0, used_legacy_fallback: false,
+            server_timings_ms: None,
+        });
     }
-    let envelope = product
-        .receipt
-        .as_ref()
-        .ok_or_else(|| anyhow!("The development service returned no receipt."))?;
-    let payload = verified_payload(
-        envelope,
-        &current_device,
-        Some(product_slug),
-        None,
-        true,
-        true,
-    )?;
-    if !payload
-        .grants
-        .iter()
-        .any(|grant| grant == &development_grant(product_slug))
-    {
-        return Err(anyhow!(
-            "The development invitation did not grant access to this product."
-        ));
+    if products.len() > 8 {
+        return Err(anyhow!("The invitation batch must contain between 1 and 8 products."));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (slug, _) in products {
+        valid_product_slug(slug)?;
+        if !seen.insert(slug.as_str()) {
+            return Err(anyhow!("The invitation batch contains a duplicate product."));
+        }
+    }
+    let key = credentials::invitation_token()?
+        .ok_or_else(|| anyhow!("No development invitation is connected."))?;
+    let current_device = device_id()?;
+    let client = crate::shared_http::service_client()
+        .map_err(anyhow::Error::msg)
+        .context("Unable to prepare the access service connection")?;
+    let request = DevelopmentBatchRequest {
+        key: &key,
+        device_id: &current_device,
+        device_name: crate::settings::effective_device_name(),
+        receipt_version: 3,
+        include_seat_counts: true,
+        products: products.iter().map(|(slug, activate)| DevelopmentBatchProduct {
+            product_slug: slug,
+            action: if *activate { "activate" } else { "refresh" },
+        }).collect(),
+    };
+    let network_started = std::time::Instant::now();
+    let response = client
+        .post(format!("{ACCESS_API_BASE}/access/refresh-batch"))
+        .timeout(std::time::Duration::from_secs(20))
+        .json(&request)
+        .send()
+        .await
+        .context("The access service could not be reached")?;
+    let network_wall_ms = network_started.elapsed().as_millis() as u64;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.json::<serde_json::Value>().await.unwrap_or_default();
+        let code = body.get("code").and_then(serde_json::Value::as_str).unwrap_or("");
+        if !batch_route_unavailable(status, code) {
+            return Err(anyhow!("The access service rejected the batch request with HTTP {status}."));
+        }
+        let fallback_started = std::time::Instant::now();
+        let fallback_results = run_bounded(products.to_vec(), 3, |(slug, activate)| async move {
+            let started = std::time::Instant::now();
+            let result = if activate {
+                activate_development_access(&slug).await
+            } else {
+                refresh_development_access(&slug).await
+            };
+            development_batch_item(&slug, result, started.elapsed().as_millis() as u64)
+        }).await;
+        let mut results = fallback_results;
+        results.sort_by(|left, right| left.product_slug.cmp(&right.product_slug));
+        return Ok(crate::models::DevelopmentAccessBatchResult {
+            results,
+            network_wall_ms: fallback_started.elapsed().as_millis() as u64,
+            total_ms: total_started.elapsed().as_millis() as u64,
+            used_legacy_fallback: true,
+            server_timings_ms: None,
+        });
+    }
+    let batch = response.json::<DevelopmentBatchResponse>().await
+        .context("The access service returned an invalid batch response")?;
+    let server_timings_ms = batch.timings_ms;
+    let requested = products.iter().map(|(slug, _)| slug.as_str()).collect::<Vec<_>>();
+    let mut mapped = map_development_batch_results(batch.results, &requested)?;
+    let mut results = Vec::with_capacity(products.len());
+    for (slug, _) in products {
+        let item = mapped.remove(slug).ok_or_else(|| anyhow!("The batch response is missing a requested product."))?;
+        let started = std::time::Instant::now();
+        let result = if !item.ok {
+            Err(anyhow!("{}", batch_failure_message(&item)))
+        } else {
+            match item.response {
+                None => Err(anyhow!("The batch success omitted its product response.")),
+                Some(response) if response.products.iter().any(|product| valid_product_slug(&product.product_slug).is_err()) => {
+                    Err(anyhow!("The batch product response contains an invalid product slug."))
+                }
+                Some(response) if response.products.iter().filter(|product| product.product_slug == *slug).count() != 1 => {
+                    Err(anyhow!("The invitation response did not contain exactly one matching product."))
+                }
+                Some(response) => accept_development_response(&response, &current_device, slug),
+            }
+        };
+        results.push(development_batch_item(slug, result, item.duration_ms.max(started.elapsed().as_millis() as u64)));
+    }
+    Ok(crate::models::DevelopmentAccessBatchResult {
+        results,
+        network_wall_ms,
+        total_ms: total_started.elapsed().as_millis() as u64,
+        used_legacy_fallback: false,
+        server_timings_ms,
+    })
+}
+
+fn batch_route_unavailable(status: u16, code: &str) -> bool {
+    status == 404 && code == "rest_no_route"
+}
+
+fn batch_failure_message(item: &DevelopmentBatchResponseItem) -> String {
+    item.error
+        .as_deref()
+        .filter(|message| !message.trim().is_empty())
+        .or(item.error_code.as_deref())
+        .unwrap_or("The invitation request failed.")
+        .to_string()
+}
+
+fn map_development_batch_results(
+    results: Vec<DevelopmentBatchResponseItem>,
+    requested: &[&str],
+) -> Result<std::collections::HashMap<String, DevelopmentBatchResponseItem>> {
+    let requested = requested.iter().copied().collect::<std::collections::HashSet<_>>();
+    let mut mapped = std::collections::HashMap::new();
+    for item in results {
+        valid_product_slug(&item.product_slug).context("The batch response contains an invalid product slug")?;
+        if !requested.contains(item.product_slug.as_str()) || mapped.insert(item.product_slug.clone(), item).is_some() {
+            return Err(anyhow!("The batch response contains an unknown or duplicate product."));
+        }
+    }
+    if mapped.len() != requested.len() {
+        return Err(anyhow!("The batch response is missing one or more requested products."));
+    }
+    Ok(mapped)
+}
+
+fn development_batch_item(
+    product_slug: &str,
+    result: Result<DevelopmentAccessStatus>,
+    duration_ms: u64,
+) -> crate::models::DevelopmentAccessBatchItem {
+    match result {
+        Ok(access) => crate::models::DevelopmentAccessBatchItem {
+            product_slug: product_slug.to_string(), ok: true, access: Some(access), error: None, duration_ms,
+        },
+        Err(error) => crate::models::DevelopmentAccessBatchItem {
+            product_slug: product_slug.to_string(), ok: false, access: None,
+            error: Some(error.to_string()), duration_ms,
+        },
+    }
+}
+
+fn accept_development_response(
+    response: &AccessResponse,
+    current_device: &str,
+    product_slug: &str,
+) -> Result<DevelopmentAccessStatus> {
+    let product = response.products.iter().find(|product| product.product_slug == product_slug)
+        .ok_or_else(|| anyhow!("The development invitation did not cover this product."))?;
+    if normalize_status(&product.status) != "active" {
+        return Err(anyhow!("The development invitation returned {} for this product.", normalize_status(&product.status)));
+    }
+    let envelope = product.receipt.as_ref().ok_or_else(|| anyhow!("The development service returned no receipt."))?;
+    let payload = verified_payload(envelope, current_device, Some(product_slug), None, true, true)?;
+    if !payload.grants.iter().any(|grant| grant == &development_grant(product_slug)) {
+        return Err(anyhow!("The development invitation did not grant access to this product."));
     }
     write_legacy_receipt(envelope, product_slug, true)?;
-    let seats = product
-        .seats_used
-        .zip(product.seats_allowed)
-        .map(|(used, allowed)| SeatCounts { used, allowed });
-    if let Some(seats) = seats.as_ref() {
-        let _ = write_development_seat_counts(product_slug, seats);
-    }
-    Ok(status_from_payload(
-        payload,
-        &current_device,
-        seats,
-    ))
+    let seats = product.seats_used.zip(product.seats_allowed).map(|(used, allowed)| SeatCounts { used, allowed });
+    if let Some(seats) = seats.as_ref() { let _ = write_development_seat_counts(product_slug, seats); }
+    Ok(status_from_payload(payload, current_device, seats))
 }
 
 pub async fn reactivate_development_access(product_slug: &str) -> Result<DevelopmentAccessStatus> {
@@ -1433,6 +1569,92 @@ fn atomic_replace(temp_path: &Path, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn batch_item(slug: &str) -> DevelopmentBatchResponseItem {
+        DevelopmentBatchResponseItem {
+            product_slug: slug.to_string(),
+            ok: false,
+            response: None,
+            error_code: Some("failed".to_string()),
+            error: Some("failed".to_string()),
+            duration_ms: 12,
+        }
+    }
+
+    #[test]
+    fn invitation_batch_request_has_exact_contract_shape() {
+        let request = DevelopmentBatchRequest {
+            key: "secret-never-log",
+            device_id: "device",
+            device_name: Some("Workstation".to_string()),
+            receipt_version: 3,
+            include_seat_counts: true,
+            products: vec![
+                DevelopmentBatchProduct { product_slug: "chromaspace", action: "refresh" },
+                DevelopmentBatchProduct { product_slug: "lensdiff", action: "activate" },
+            ],
+        };
+        let json = serde_json::to_value(request).unwrap();
+        assert_eq!(json, serde_json::json!({
+            "key":"secret-never-log", "device_id":"device", "device_name":"Workstation",
+            "receipt_version":3, "include_seat_counts":true,
+            "products":[{"product_slug":"chromaspace","action":"refresh"},{"product_slug":"lensdiff","action":"activate"}]
+        }));
+    }
+
+    #[test]
+    fn invitation_batch_response_accepts_optional_server_timings() {
+        let older = serde_json::from_value::<DevelopmentBatchResponse>(serde_json::json!({
+            "results": []
+        })).unwrap();
+        assert!(older.timings_ms.is_none());
+
+        let previous_server = serde_json::from_value::<DevelopmentBatchResponse>(serde_json::json!({
+            "results": [],
+            "timings_ms": { "authentication": 7, "products": 18, "total": 25 }
+        })).unwrap();
+        assert_eq!(previous_server.timings_ms.unwrap().seat_counts, None);
+
+        let newer = serde_json::from_value::<DevelopmentBatchResponse>(serde_json::json!({
+            "results": [],
+            "timings_ms": { "authentication": 7, "products": 18, "seat_counts": 4, "total": 25 }
+        })).unwrap();
+        let timings = newer.timings_ms.unwrap();
+        assert_eq!(timings.authentication, 7);
+        assert_eq!(timings.products, 18);
+        assert_eq!(timings.seat_counts, Some(4));
+        assert_eq!(timings.total, 25);
+    }
+
+    #[test]
+    fn invitation_batch_mapping_is_order_independent_and_rejects_ambiguous_sets() {
+        let mapped = map_development_batch_results(vec![batch_item("lensdiff"), batch_item("chromaspace")], &["chromaspace", "lensdiff"]).unwrap();
+        assert_eq!(mapped.keys().cloned().collect::<std::collections::BTreeSet<_>>(), ["chromaspace", "lensdiff"].into_iter().map(str::to_string).collect());
+        assert!(map_development_batch_results(vec![batch_item("chromaspace")], &["chromaspace", "lensdiff"]).is_err());
+        assert!(map_development_batch_results(vec![batch_item("chromaspace"), batch_item("chromaspace")], &["chromaspace"]).is_err());
+        assert!(map_development_batch_results(vec![batch_item("other")], &["chromaspace"]).is_err());
+        assert!(map_development_batch_results(vec![batch_item("Bad_Slug")], &["chromaspace"]).is_err());
+    }
+
+    #[test]
+    fn invitation_batch_fallback_only_matches_missing_route() {
+        assert!(batch_route_unavailable(404, "rest_no_route"));
+        assert!(!batch_route_unavailable(404, ""));
+        assert!(!batch_route_unavailable(400, "rest_no_route"));
+        assert!(!batch_route_unavailable(401, "rest_forbidden"));
+        assert!(!batch_route_unavailable(500, ""));
+    }
+
+    #[test]
+    fn invitation_batch_failure_prefers_readable_server_message() {
+        let mut item = batch_item("chromaspace");
+        item.error_code = Some("authorization_denied".to_string());
+        item.error = Some("This invitation cannot access Chromaspace.".to_string());
+        assert_eq!(batch_failure_message(&item), "This invitation cannot access Chromaspace.");
+
+        item.error = Some("  ".to_string());
+        assert_eq!(batch_failure_message(&item), "authorization_denied");
+    }
 
     #[test]
     fn paid_refresh_batch_is_bounded_and_keeps_partial_results() {

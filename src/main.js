@@ -4,15 +4,18 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 import { classifyInvitationVerificationResponse, invitationRequestAction } from "./invitation-flow.js";
-import { mapBounded } from "./bounded-queue.js";
 import "./styles.css";
 
 const INVITATION_METADATA_KEY = "moaz.pluginManager.invitationMetadata";
+const DASHBOARD_CACHE_KEY = "moaz.pluginManager.dashboardCache.v1";
+const DASHBOARD_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const INVITATION_API_BASE = "https://moazelgabry.com/wp-json/moaz-releases/v1";
 
 const state = {
   busy: false,
   dashboard: null,
+  dashboardIsStale: false,
+  accessResolved: false,
   activeOperation: null,
   invitation: loadInvitationMetadata(),
   invitationStatusRequest: null,
@@ -32,6 +35,7 @@ const elements = {
   platformIcon: document.querySelector("#manager-platform-icon"),
   managerIdentity: document.querySelector("#manager-identity"),
   catalogSource: document.querySelector("#catalog-source"),
+  catalogSyncStatus: document.querySelector("#catalog-sync-status"),
   betaToggle: document.querySelector("#beta-releases-toggle"),
   developmentToggle: document.querySelector("#development-builds-toggle"),
   invitationAccessState: document.querySelector("#invitation-access-state"),
@@ -170,6 +174,185 @@ function loadInvitationMetadata() {
     };
   } catch {
     return { status: "disconnected", email: "", receipt: "", requestId: "" };
+  }
+}
+
+function safeCachedUrl(value) {
+  if (typeof value !== "string" || !value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function readDashboardCache() {
+  try {
+    const record = JSON.parse(localStorage.getItem(DASHBOARD_CACHE_KEY) ?? "null");
+    const age = Date.now() - Number(record?.savedAt);
+    const dashboard = record?.dashboard;
+    if (
+      record?.version !== 1 ||
+      !Number.isFinite(age) || age < 0 || age > DASHBOARD_CACHE_MAX_AGE_MS ||
+      !dashboard?.manager || !Array.isArray(dashboard.plugins)
+    ) return null;
+
+    const manager = dashboard.manager;
+    const cachedManager = {
+      appVersion: typeof manager.appVersion === "string" ? manager.appVersion : "",
+      platform: typeof manager.platform === "string" ? manager.platform : "",
+      arch: typeof manager.arch === "string" ? manager.arch : "",
+      updaterConfigured: Boolean(manager.updaterConfigured),
+      catalogUrl: typeof manager.catalogUrl === "string" ? manager.catalogUrl : "Saved catalog",
+      betaReleasesEnabled: Boolean(manager.betaReleasesEnabled),
+      developmentBuildsEnabled: Boolean(manager.developmentBuildsEnabled),
+      // Connection and grant state are never restored from the presentation cache.
+      developmentInvitationConnected: false,
+      developmentInvitationHasAccess: null
+    };
+    const plugins = dashboard.plugins.filter((plugin) =>
+      plugin && typeof plugin.pluginId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/i.test(plugin.pluginId) &&
+      typeof plugin.displayName === "string" && typeof plugin.latestVersion === "string"
+    ).map((plugin) => ({
+      pluginId: plugin.pluginId,
+      displayName: plugin.displayName,
+      iconUrl: safeCachedUrl(plugin.iconUrl),
+      latestVersion: plugin.latestVersion,
+      betaRelease: Boolean(plugin.betaRelease),
+      releaseChannel: ["stable", "beta", "dev", "private"].includes(plugin.releaseChannel) ? plugin.releaseChannel : "stable",
+      installedVersion: typeof plugin.installedVersion === "string" ? plugin.installedVersion : null,
+      installPath: typeof plugin.installPath === "string" ? plugin.installPath : "",
+      bundleName: typeof plugin.bundleName === "string" ? plugin.bundleName : "",
+      installed: Boolean(plugin.installed),
+      managedInstall: Boolean(plugin.managedInstall),
+      needsUpdate: Boolean(plugin.needsUpdate),
+      channelSwitchAvailable: Boolean(plugin.channelSwitchAvailable),
+      accessMode: ["free", "licensed", "unknown"].includes(plugin.accessMode) ? plugin.accessMode : "unknown",
+      licenseUrl: safeCachedUrl(plugin.licenseUrl),
+      channelSwitchMode: typeof plugin.channelSwitchMode === "string" ? plugin.channelSwitchMode : null,
+      catalogBehindInstalled: Boolean(plugin.catalogBehindInstalled),
+      status: typeof plugin.status === "string" ? plugin.status : "Unknown",
+      releaseNotesUrl: safeCachedUrl(plugin.releaseNotesUrl) ?? "",
+      releaseHighlights: null,
+      // Diagnostic metadata can contain machine-specific values; reload it from the live catalog.
+      diagnostics: null,
+      availableVersions: Array.isArray(plugin.availableVersions) ? plugin.availableVersions
+        .filter((option) => option && typeof option.version === "string")
+        .map((option) => ({
+          version: option.version,
+          label: typeof option.label === "string" ? option.label : option.version,
+          releaseDate: typeof option.releaseDate === "string" ? option.releaseDate : "",
+          releaseNotesUrl: safeCachedUrl(option.releaseNotesUrl) ?? "",
+          releaseHighlights: null,
+          isCurrentLatest: Boolean(option.isCurrentLatest),
+          isInstalled: Boolean(option.isInstalled),
+          actionLabel: typeof option.actionLabel === "string" ? option.actionLabel : "Install selected",
+          channel: ["stable", "beta", "dev", "private"].includes(option.channel) ? option.channel : "stable"
+        })) : []
+    }));
+    return {
+      dashboard: {
+        manager: cachedManager,
+        catalogSource: typeof dashboard.catalogSource === "string" ? dashboard.catalogSource : "saved",
+        developmentWarning: null,
+        plugins
+      },
+      savedAt: Number(record.savedAt)
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeDashboardCache(dashboard) {
+  if (!dashboard?.manager || !Array.isArray(dashboard.plugins) || hasLocalDevCatalog(dashboard)) return;
+  try {
+    // Cache only catalog presentation data. Access is re-read from locally
+    // verified receipts before the cached dashboard is shown.
+    const plugins = dashboard.plugins.map((plugin) => ({
+      pluginId: plugin.pluginId,
+      displayName: plugin.displayName,
+      iconUrl: safeCachedUrl(plugin.iconUrl),
+      latestVersion: plugin.latestVersion,
+      betaRelease: Boolean(plugin.betaRelease),
+      releaseChannel: plugin.releaseChannel,
+      installedVersion: plugin.installedVersion ?? null,
+      installPath: plugin.installPath ?? "",
+      bundleName: plugin.bundleName ?? "",
+      installed: Boolean(plugin.installed),
+      managedInstall: Boolean(plugin.managedInstall),
+      needsUpdate: Boolean(plugin.needsUpdate),
+      channelSwitchAvailable: Boolean(plugin.channelSwitchAvailable),
+      accessMode: plugin.accessMode,
+      licenseUrl: safeCachedUrl(plugin.licenseUrl),
+      channelSwitchMode: plugin.channelSwitchMode ?? null,
+      catalogBehindInstalled: Boolean(plugin.catalogBehindInstalled),
+      status: plugin.status ?? "Unknown",
+      releaseNotesUrl: safeCachedUrl(plugin.releaseNotesUrl) ?? "",
+      availableVersions: (plugin.availableVersions ?? []).map((option) => ({
+        version: option.version,
+        label: option.label ?? option.version,
+        releaseDate: option.releaseDate ?? "",
+        releaseNotesUrl: safeCachedUrl(option.releaseNotesUrl) ?? "",
+        isCurrentLatest: Boolean(option.isCurrentLatest),
+        isInstalled: Boolean(option.isInstalled),
+        actionLabel: option.actionLabel ?? "Install selected",
+        channel: option.channel
+      }))
+    }));
+    const cached = {
+      ...dashboard,
+      manager: {
+        ...dashboard.manager,
+        developmentInvitationConnected: false,
+        developmentInvitationHasAccess: null
+      },
+      developmentWarning: null,
+      plugins
+    };
+    localStorage.setItem(DASHBOARD_CACHE_KEY, JSON.stringify({ version: 1, savedAt: Date.now(), dashboard: cached }));
+  } catch {
+    // A full or unavailable webview storage area must not affect startup.
+  }
+}
+
+function setCatalogSyncStatus(message = "", mode = "") {
+  if (!elements.catalogSyncStatus) return;
+  elements.catalogSyncStatus.textContent = message;
+  elements.catalogSyncStatus.dataset.mode = mode;
+  elements.catalogSyncStatus.classList.toggle("hidden", !message);
+}
+
+async function hydrateLocalDashboardAccess() {
+  const plugins = state.dashboard?.plugins ?? [];
+  const [access, development] = await Promise.all([
+    invoke("access_state").catch(() => null),
+    Promise.all(plugins.filter((plugin) => plugin.accessMode === "licensed" && ["dev", "private"].includes(plugin.releaseChannel))
+      .map(async (plugin) => {
+        try {
+          const receiptStatus = await invoke("development_receipt_status", { productSlug: plugin.pluginId });
+          const seats = receiptStatus === "active"
+            ? await invoke("development_seat_counts", { productSlug: plugin.pluginId }).catch(() => null)
+            : null;
+          return { plugin, receiptStatus, seats };
+        } catch {
+          return { plugin, receiptStatus: "unknown", seats: null };
+        }
+      }))
+  ]);
+  if (access) {
+    state.access = access;
+    state.accessResolved = true;
+  } else {
+    state.access = { deviceId: "", products: [] };
+    state.accessResolved = false;
+  }
+  for (const { plugin, receiptStatus, seats } of development) {
+    plugin.developmentReceiptStatus = receiptStatus;
+    plugin.developmentSeats = seats ?? undefined;
+    if (receiptStatus === "active") activatedDevelopmentProducts.add(plugin.pluginId);
+    else activatedDevelopmentProducts.delete(plugin.pluginId);
   }
 }
 
@@ -347,10 +530,10 @@ function applyReleaseControlState() {
   const invitationRequestActive = ["pending", "verification_required", "approved_key_confirmation"].includes(state.invitation.status);
   const invitationRequestTrackable = (state.invitation.status === "pending" && Boolean(state.invitation.receipt)) || state.invitation.status === "approved_key_confirmation";
   elements.betaToggle.checked = Boolean(manager.betaReleasesEnabled);
-  elements.betaToggle.disabled = state.busy;
+  elements.betaToggle.disabled = state.busy || state.dashboardIsStale;
   elements.betaToggle.closest(".toggle-row")?.classList.remove("forced-toggle");
   elements.developmentToggle.checked = developmentEnabled;
-  elements.developmentToggle.disabled = state.busy;
+  elements.developmentToggle.disabled = state.busy || state.dashboardIsStale;
   if (elements.invitationAccessState) {
     elements.invitationAccessState.dataset.status = invitationHasNoPluginAccess
       ? "no_access"
@@ -415,7 +598,7 @@ function applyReleaseControlState() {
     elements.invitationSettingsCopy.textContent = invitationConnected
       ? invitationHasNoPluginAccess
         ? "Access to all plugins has been revoked. Contact support@moazelgabry.com if you need help."
-        : "Manage your invitation access."
+        : "Manage your invitation license."
       : state.invitation.status === "verification_required"
         ? "Enter the verification code sent to your email to finish this request."
         : state.invitation.status === "approved_key_confirmation"
@@ -1151,7 +1334,7 @@ function renderPlugins() {
       </header>
 
       <div class="plugin-actions">
-        <button type="button" class="plugin-main-action ${primaryActionClass(primaryLabel)}" data-plugin-id="${plugin.pluginId}" data-action="${primaryRequest}" ${seatPreview ? 'disabled title="Preview card only; no installer is configured."' : ""}>${primaryLabel}</button>
+        <button type="button" class="plugin-main-action ${primaryActionClass(primaryLabel)}" data-plugin-id="${escapeHtml(plugin.pluginId)}" data-action="${escapeHtml(primaryRequest)}" ${seatPreview || state.dashboardIsStale ? `disabled title="${seatPreview ? "Preview card only; no installer is configured." : "Waiting for the current catalog."}"` : ""}>${primaryLabel}</button>
         <div class="plugin-secondary-controls">
           <div class="plugin-action-icons">
             ${showDiagnostics ? diagnosticsButtonMarkup("main-action-diagnostics-button") : ""}
@@ -1245,8 +1428,8 @@ function isSeatPreviewPlugin(plugin) {
   return plugin?.pluginId === "seat-preview" && hasLocalDevCatalog();
 }
 
-function hasLocalDevCatalog() {
-  return (state.dashboard?.catalogSource ?? "").split("+").includes("local-dev");
+function hasLocalDevCatalog(dashboard = state.dashboard) {
+  return (dashboard?.catalogSource ?? "").split("+").includes("local-dev");
 }
 
 function renderSeatPreviewAccessDialog(plugin) {
@@ -1342,9 +1525,11 @@ function pluginAccessMarkup(plugin) {
   if (plugin.accessMode === "unknown") return '<div class="product-access-inline"><span class="plugin-channel-tag plugin-access-unknown-tag">Access setup needed</span></div>';
   if (plugin.accessMode !== "licensed") return "";
   if (["dev", "private"].includes(plugin.releaseChannel)) {
+    const receiptStatus = plugin.developmentReceiptStatus ?? "unknown";
+    const activationLabel = receiptStatus === "inactive" ? "Activate this device" : "Reactivate this device";
     return `<div class="product-access-inline">
-      <span class="plugin-channel-tag plugin-invitation-access-tag" data-receipt-status="${escapeHtml(plugin.developmentReceiptStatus ?? "inactive")}" title="Development receipt: ${escapeHtml(plugin.developmentReceiptStatus ?? "inactive")}">Invitation access</span>
-      ${state.dashboard?.manager?.developmentInvitationConnected && plugin.developmentReceiptStatus !== "active" ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="reactivate-invitation">Reactivate this device</button>` : ""}
+      <span class="plugin-channel-tag plugin-invitation-access-tag" data-receipt-status="${escapeHtml(receiptStatus)}" title="Development receipt: ${escapeHtml(receiptStatus)}">Invitation license</span>
+      ${state.dashboard?.manager?.developmentInvitationConnected && receiptStatus !== "active" ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="reactivate-invitation" ${state.dashboardIsStale ? 'disabled title="Waiting for the current invitation catalog."' : ""}>${activationLabel}</button>` : ""}
     </div>`;
   }
   const access = accessForProduct(plugin.pluginId);
@@ -1357,12 +1542,12 @@ function pluginAccessMarkup(plugin) {
   return `
     <div class="product-access-inline" aria-label="${escapeHtml(plugin.displayName)} product access">
       <div class="product-access-summary">
-        <span class="license-status-pill" data-status="${status}">${accessStatusLabel(status)}${accessExpiryLabel(access?.expiresAt)}</span>
+      <span class="license-status-pill" data-status="${state.accessResolved ? status : "checking"}">${state.accessResolved ? `${accessStatusLabel(status)}${accessExpiryLabel(access?.expiresAt)}` : "Checking access…"}</span>
       </div>
       <div class="product-access-actions">
-        ${needsKey ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="enter">${status === "expired" ? "Enter replacement key" : "Enter license key"}</button>` : ""}
-        ${activated ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="manage">Manage access</button>` : ""}
-        ${plugin.licenseUrl && status !== "active" ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="get">Get a license</button>` : ""}
+        ${needsKey ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="enter" ${state.dashboardIsStale ? 'disabled title="Waiting for the current catalog."' : ""}>${status === "expired" ? "Enter replacement key" : "Enter license key"}</button>` : ""}
+        ${activated ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="manage" ${state.dashboardIsStale ? 'disabled title="Waiting for the current catalog."' : ""}>Manage access</button>` : ""}
+        ${plugin.licenseUrl && status !== "active" ? `<button type="button" class="subtle-button" data-license-product="${escapeHtml(plugin.pluginId)}" data-license-action="get" ${state.dashboardIsStale ? 'disabled title="Waiting for the current catalog."' : ""}>Get a license</button>` : ""}
       </div>
     </div>
   `;
@@ -1492,7 +1677,7 @@ async function saveDeviceName() {
     renderPlugins();
     logActivity("Connected license refresh completed.");
   } else if (licenseRefresh === "partial") {
-    logActivity("Device name saved. Some licenses refreshed; check the license refresh details above.");
+    logActivity("Device name saved. Some licenses need attention; check their status above.");
   } else {
     logActivity("Device name saved. License refresh was unavailable; try refreshing access again later.");
   }
@@ -1506,7 +1691,8 @@ async function activateDevelopmentReceiptsForCatalog() {
     .map((plugin) => [plugin.pluginId, plugin])).values()];
   const isCatalogRefresh = state.activeOperation?.kind === "catalog";
   const invitationConnected = Boolean(state.dashboard?.manager?.developmentInvitationConnected);
-  const totalChecks = plugins.length * (invitationConnected ? 2 : 1);
+  const products = plugins.map((plugin) => plugin.pluginId);
+  let totalChecks = plugins.length;
   let completedChecks = 0;
   const reportAccessProgress = (pluginName, stage) => {
     if (!isCatalogRefresh) return;
@@ -1517,24 +1703,29 @@ async function activateDevelopmentReceiptsForCatalog() {
       detail: pluginName ? `${stage}: ${pluginName}` : "No development receipts need checking"
     });
   };
-  for (const plugin of plugins) {
-    reportAccessProgress(plugin.displayName, "Checking receipt status");
+  reportAccessProgress(null, "Checking local receipt status");
+  const localResults = await Promise.all(plugins.map(async (plugin) => {
+    let receiptStatus = "unknown";
+    let seats;
     try {
-      plugin.developmentReceiptStatus = await invoke("development_receipt_status", {
+      receiptStatus = await invoke("development_receipt_status", {
         productSlug: plugin.pluginId
       });
-    } catch {
-      plugin.developmentReceiptStatus = "unknown";
-    }
-    if (plugin.developmentReceiptStatus === "active") {
-      activatedDevelopmentProducts.add(plugin.pluginId);
+    } catch {}
+    if (receiptStatus === "active") {
       try {
-        plugin.developmentSeats = await invoke("development_seat_counts", {
+        seats = await invoke("development_seat_counts", {
           productSlug: plugin.pluginId
         });
-      } catch {
-        plugin.developmentSeats = undefined;
-      }
+      } catch {}
+    }
+    return { plugin, receiptStatus, seats };
+  }));
+  for (const { plugin, receiptStatus, seats } of localResults) {
+    plugin.developmentReceiptStatus = receiptStatus;
+    if (receiptStatus === "active") {
+      activatedDevelopmentProducts.add(plugin.pluginId);
+      plugin.developmentSeats = seats;
     } else {
       activatedDevelopmentProducts.delete(plugin.pluginId);
       plugin.developmentSeats = undefined;
@@ -1542,7 +1733,7 @@ async function activateDevelopmentReceiptsForCatalog() {
     completedChecks += 1;
     reportAccessProgress(plugin.displayName, "Receipt status checked");
   }
-  const products = plugins.map((plugin) => plugin.pluginId);
+  totalChecks += invitationConnected ? plugins.filter((plugin) => plugin.developmentReceiptStatus === "active").length : 0;
   const availableProducts = new Set(products);
   for (const productSlug of activatedDevelopmentProducts) {
     if (!availableProducts.has(productSlug)) {
@@ -1550,32 +1741,57 @@ async function activateDevelopmentReceiptsForCatalog() {
     }
   }
   if (!invitationConnected) {
-    activatedDevelopmentProducts.clear();
     reportAccessProgress(null, "No connected invitation");
     return;
   }
-  await mapBounded(products, 3, async (productSlug) => {
-    const command = activatedDevelopmentProducts.has(productSlug)
-      ? "refresh_development_access"
-      : "activate_development_access";
-    return invoke(command, { productSlug });
-  }, (productSlug, _index, result) => {
-    const plugin = plugins.find((item) => item.pluginId === productSlug);
-    if (result.ok) {
-      const access = result.value;
-      activatedDevelopmentProducts.add(productSlug);
-      if (plugin) {
-        plugin.developmentReceiptStatus = access.status;
-        if (access.seats) plugin.developmentSeats = access.seats;
+  // Startup sync may renew a receipt that already verifies locally. A missing
+  // receipt must never cause a background activation or consume a seat.
+  const productsToRefresh = plugins
+    .filter((plugin) => plugin.developmentReceiptStatus === "active")
+    .map((plugin) => plugin.pluginId);
+  if (productsToRefresh.length === 0) {
+    reportAccessProgress(null, products.length ? "No saved development receipts to refresh" : "No invitation products to refresh");
+    return;
+  }
+  for (let offset = 0; offset < productsToRefresh.length; offset += 8) {
+    const batchProducts = productsToRefresh.slice(offset, offset + 8);
+    try {
+      const refreshed = await invoke("refresh_development_access_batch", {
+        products: batchProducts.map((productSlug) => ({
+          productSlug,
+          activate: false
+        }))
+      });
+      const bySlug = new Map((refreshed.results ?? []).map((result) => [result.productSlug, result]));
+      for (const productSlug of batchProducts) {
+        const result = bySlug.get(productSlug);
+        const plugin = plugins.find((item) => item.pluginId === productSlug);
+        if (result?.ok && result.access) {
+          const access = result.access;
+          activatedDevelopmentProducts.add(productSlug);
+          if (plugin) {
+            plugin.developmentReceiptStatus = access.status;
+            if (access.seats) plugin.developmentSeats = access.seats;
+          }
+          logActivity(`Development access refreshed for ${productSlug}.`);
+        } else {
+          const parsed = parseUiError(result?.error, result ? "Development receipt is unavailable." : "The batch response omitted this product.");
+          logActivity(`Development receipt unavailable for ${productSlug}: ${activityErrorSummary(parsed)}`);
+        }
+        completedChecks += 1;
+        reportAccessProgress(plugin?.displayName, "Receipt check complete");
       }
-      logActivity(`Development access refreshed for ${productSlug}.`);
-    } else {
-      const parsed = parseUiError(result.error, "Development receipt is unavailable.");
-      logActivity(`Development receipt unavailable for ${productSlug}: ${activityErrorSummary(parsed)}`);
+    } catch (error) {
+      const parsed = parseUiError(error, "Development invitation refresh is unavailable.");
+      for (const productSlug of batchProducts) {
+        const plugin = plugins.find((item) => item.pluginId === productSlug);
+        logActivity(`Development receipt unavailable for ${productSlug}: ${parsed.summary}`);
+        completedChecks += 1;
+        reportAccessProgress(plugin?.displayName, "Receipt check complete");
+      }
+      logActivity(`Development invitation refresh unavailable: ${parsed.summary}`);
     }
-    completedChecks += 1;
-    reportAccessProgress(plugin?.displayName, "Receipt check complete");
-  });
+  }
   reportAccessProgress(null, "Development access refreshed");
 }
 
@@ -1988,7 +2204,7 @@ function openInvitationSettings() {
   elements.replaceInvitationButton?.classList.toggle("hidden", !invitationConnected);
   if (elements.invitationSettingsCopy) {
     elements.invitationSettingsCopy.textContent = invitationConnected
-      ? "Manage your invitation access."
+      ? "Manage your invitation license."
       : state.invitation.status === "verification_required"
         ? "Enter the verification code sent to your email to finish this request."
         : state.invitation.status === "approved_key_confirmation"
@@ -2131,6 +2347,10 @@ async function submitLicenseActivation(event) {
 }
 
 async function reactivateInvitationProduct(plugin) {
+  if (state.dashboardIsStale) {
+    logActivity("Invitation license is waiting for the current catalog before an activation can start.");
+    return;
+  }
   const button = [...elements.pluginList.querySelectorAll('[data-license-action="reactivate-invitation"]')]
     .find((candidate) => candidate.dataset.licenseProduct === plugin.pluginId);
   if (button) button.disabled = true;
@@ -2139,9 +2359,9 @@ async function reactivateInvitationProduct(plugin) {
     plugin.developmentReceiptStatus = access.status;
     if (access.seats) plugin.developmentSeats = access.seats;
     renderPlugins();
-    logActivity(`${plugin.displayName}: invitation access reactivated on this device.`);
+    logActivity(`${plugin.displayName}: invitation license reactivated on this device.`);
   } catch (error) {
-    showAlert(parseUiError(error, `Couldn’t reactivate ${plugin.displayName} invitation access.`));
+    showAlert(parseUiError(error, `Couldn’t reactivate ${plugin.displayName} invitation license.`));
   } finally {
     if (button) button.disabled = false;
   }
@@ -2154,14 +2374,16 @@ async function refreshLicenseAccess() {
   try {
     const refreshed = await invoke("refresh_access", { productSlugs: products });
     state.access = refreshed.state;
+    state.accessResolved = true;
     for (const failure of refreshed.failures ?? []) {
       logActivity(`License ${failure.licenseId}: ${refreshFailureLabel(failure.reason)}.`);
     }
     const failures = refreshed.failures ?? [];
-    const durations = refreshed.durations ?? {};
     const outcome = failures.length ? "partial" : "complete";
-    logActivity(`License refresh ${outcome}: ${durations.totalMs ?? 0} ms total (prepare ${durations.preparationMs ?? 0} ms, requests ${durations.networkWallMs ?? 0} ms, save ${durations.persistMs ?? 0} ms).`);
-    if (failures.length) renderPlugins();
+    logActivity(failures.length
+      ? `License refresh completed with ${failures.length} issue${failures.length === 1 ? "" : "s"}.`
+      : "License refresh complete.");
+    renderPlugins();
     return outcome;
   } catch (error) {
     logActivity(`License refresh unavailable: ${parseUiError(error, "License access is unavailable.").summary}`);
@@ -2180,43 +2402,67 @@ function refreshFailureLabel(reason) {
   return labels[reason] ?? "refresh failed";
 }
 
-async function refreshDashboard() {
-  startOperation("catalog", null, "Refreshing plugin catalog");
-  const operationId = state.activeOperation.operationId;
-  setBusy(true);
-  try {
-    hideAlert();
-    state.dashboard = await invoke("dashboard_state", { operationId });
-    // Show the catalog as soon as it is available. Development receipt checks
-    // can take several seconds, and withholding the dashboard until they finish
-    // makes a valid catalog look empty during startup or refresh.
-    renderDashboard();
-    // renderDashboard creates the plugin controls, so keep them disabled while
-    // the remaining access checks are still updating their status.
+async function refreshDashboard({ background = false } = {}) {
+  if (!background) {
+    state.dashboardIsStale = true;
+    setCatalogSyncStatus(state.dashboard ? "Checking for updates…" : "", state.dashboard ? "checking" : "");
+    startOperation("catalog", null, "Refreshing plugin catalog");
     setBusy(true);
+  } else {
+    setCatalogSyncStatus("Checking for updates…", "checking");
+  }
+  const operationId = background ? null : state.activeOperation.operationId;
+  try {
+    if (!background) hideAlert();
+    const previousStatuses = new Map((state.dashboard?.plugins ?? []).map((plugin) => [plugin.pluginId, {
+      status: plugin.developmentReceiptStatus,
+      seats: plugin.developmentSeats
+    }]));
+    const freshDashboard = await invoke("dashboard_state", { operationId });
+    for (const plugin of freshDashboard.plugins ?? []) {
+      const previous = previousStatuses.get(plugin.pluginId);
+      if (previous?.status) plugin.developmentReceiptStatus = previous.status;
+      if (previous?.seats) plugin.developmentSeats = previous.seats;
+    }
+    state.dashboard = freshDashboard;
+    state.dashboardIsStale = false;
+    setCatalogSyncStatus("Checking access…", "checking");
+    writeDashboardCache(state.dashboard);
+    // Resolve locally verifiable receipts before showing server-refresh results.
+    // This is disk and signature work only; network renewal follows separately.
+    await hydrateLocalDashboardAccess();
+    renderDashboard();
     await activateDevelopmentReceiptsForCatalog();
-    updateOperationProgress({
-      label: "Refreshing access status",
-      percent: 99,
-      detail: "Checking saved product access"
-    });
-    try {
-      state.access = await invoke("access_state");
-    } catch (error) {
-      state.access = { deviceId: "", products: [] };
-      logActivity(`License access status is unavailable: ${parseUiError(error, "License access is unavailable.").summary}`);
+    if (!state.accessResolved) {
+      try {
+        state.access = await invoke("access_state");
+        state.accessResolved = true;
+      } catch (error) {
+        state.access = { deviceId: "", products: [] };
+        logActivity(`License access status is unavailable: ${parseUiError(error, "License access is unavailable.").summary}`);
+      }
     }
     renderDashboard();
-    updateOperationProgress({ label: "Catalog refresh complete", percent: 100, detail: "All available plugin entries are loaded" });
+    if (!background) updateOperationProgress({ label: "Catalog refresh complete", percent: 100, detail: "All available plugin entries are loaded" });
     logActivity("Plugin catalog refreshed.");
+    setCatalogSyncStatus("", "");
   } catch (error) {
     const parsed = parseUiError(error, "Couldn't refresh the plugin catalog right now.");
-    showAlert(parsed);
-    logActivity(`Catalog refresh failed: ${activityErrorSummary(parsed)}`);
-    elements.pluginList.innerHTML = `<div class="empty-state">${parsed.summary}</div>`;
+    if (background && state.dashboard) {
+      state.dashboardIsStale = true;
+      setCatalogSyncStatus("Saved catalog · offline", "offline");
+      logActivity(`Background catalog refresh unavailable; showing the saved catalog: ${activityErrorSummary(parsed)}`);
+      renderDashboard();
+    } else {
+      showAlert(parsed);
+      logActivity(`Catalog refresh failed: ${activityErrorSummary(parsed)}`);
+      elements.pluginList.innerHTML = `<div class="empty-state">${escapeHtml(parsed.summary)}</div>`;
+    }
   } finally {
-    finishOperation();
-    setBusy(false);
+    if (!background) {
+      finishOperation();
+      setBusy(false);
+    }
   }
 }
 
@@ -2306,6 +2552,10 @@ async function runManagerUpdateCheck({ silent = false } = {}) {
 }
 
 async function applyPluginAction(pluginId, action, targetVersion = null) {
+  if (state.dashboardIsStale && !action.includes("uninstall")) {
+    logActivity(`${pluginId}: waiting for the current catalog before starting this action.`);
+    return;
+  }
   const activeLabel =
     action === "install-selected"
       ? "Installing selected version"
@@ -2569,12 +2819,36 @@ listen("plugin-log-export-progress", (event) => {
   logActivity(`Diagnostics progress updates unavailable: ${String(error)}`);
 });
 
-hydrateInvitationReceipt().finally(async () => {
-  await loadDeviceNameSettings().catch((error) => logActivity(`Device name settings unavailable: ${String(error)}`));
-  await refreshDashboard();
-  await refreshLicenseAccess();
-  renderPlugins();
+async function bootstrapDashboard() {
+  const hydrateStartupMetadata = () => Promise.allSettled([
+    hydrateInvitationReceipt(),
+    loadDeviceNameSettings().catch((error) => logActivity(`Device name settings unavailable: ${String(error)}`))
+  ]);
+  const cached = readDashboardCache();
+  if (cached) {
+    state.dashboard = cached.dashboard;
+    state.dashboardIsStale = true;
+    setCatalogSyncStatus("Checking for updates…", "checking");
+    await hydrateLocalDashboardAccess();
+    renderDashboard();
+    logActivity("Showing the saved catalog while checking for updates.");
+    // Credential and device labels hydrate after the locally verified view is visible.
+    await Promise.allSettled([
+      refreshDashboard({ background: true }),
+      hydrateStartupMetadata()
+    ]);
+    await refreshLicenseAccess();
+  } else {
+    setCatalogSyncStatus("Loading catalog…", "checking");
+    const metadata = hydrateStartupMetadata();
+    await refreshDashboard({ background: true });
+    await Promise.allSettled([refreshLicenseAccess(), metadata]);
+  }
   if (["pending", "approved_key_confirmation"].includes(state.invitation.status) && state.invitation.receipt) {
     refreshInvitationRequestStatus();
   }
+}
+
+bootstrapDashboard().catch((error) => {
+  logActivity(`Manager startup could not finish: ${parseUiError(error, "Some manager status is unavailable.").summary}`);
 });

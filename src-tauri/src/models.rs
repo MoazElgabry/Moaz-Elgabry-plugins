@@ -27,6 +27,43 @@ pub struct DevelopmentAccessStatus {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DevelopmentAccessBatchResult {
+    pub results: Vec<DevelopmentAccessBatchItem>,
+    pub network_wall_ms: u64,
+    pub total_ms: u64,
+    pub used_legacy_fallback: bool,
+    pub server_timings_ms: Option<DevelopmentAccessServerTimings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevelopmentAccessServerTimings {
+    pub authentication: u64,
+    pub products: u64,
+    #[serde(default, rename(deserialize = "seat_counts", serialize = "seatCounts"))]
+    pub seat_counts: Option<u64>,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevelopmentAccessBatchRequestItem {
+    pub product_slug: String,
+    pub activate: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevelopmentAccessBatchItem {
+    pub product_slug: String,
+    pub ok: bool,
+    pub access: Option<DevelopmentAccessStatus>,
+    pub error: Option<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccessState {
     pub device_id: String,
     pub products: Vec<AccessProductStatus>,

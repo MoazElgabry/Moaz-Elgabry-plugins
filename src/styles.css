@@ -209,6 +209,18 @@ h2 {
   letter-spacing: 0.08em;
 }
 
+.catalog-sync-status {
+  display: block;
+  margin-top: 0.18rem;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  line-height: 1.25;
+}
+
+.catalog-sync-status[data-mode="offline"] {
+  color: #d0b878;
+}
+
 h3 {
   font-size: 1.6rem;
   line-height: 1;

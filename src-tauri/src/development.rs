@@ -16,7 +16,6 @@ const HYOGEN_BUNDLE_IDENTIFIER: &str = "com.moazelgabry.hyogen.dev";
 const HYOGEN_BUNDLE_NAME: &str = "Hyogen.ofx.bundle";
 const HYOGEN_MODULES_BUNDLE_IDENTIFIER: &str = "com.moazelgabry.hyogen.modules";
 const HYOGEN_MODULES_BUNDLE_NAME: &str = "HyogenModules.ofx.bundle";
-const CATALOG_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const HOST_PROCESSES: &[&str] = &[
     "Resolve",
     "DaVinci Resolve",
@@ -200,6 +199,11 @@ pub fn invitation_was_rejected(error: &anyhow::Error) -> bool {
 async fn fetch_catalog(client: &Client, token: &str) -> Result<ValidatedDevelopmentCatalog> {
     let response = client
         .get(format!("{DEV_API_BASE}/dev/catalog"))
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("MoazElgabryPlugins/", env!("CARGO_PKG_VERSION")),
+        )
+        .timeout(std::time::Duration::from_secs(10))
         .bearer_auth(token)
         .send()
         .await
@@ -639,10 +643,8 @@ fn catalog_client() -> Result<Client> {
     if !DEV_API_ORIGIN.starts_with("https://") {
         bail!("The production development service must use HTTPS.");
     }
-    Client::builder()
-        .user_agent(concat!("MoazElgabryPlugins/", env!("CARGO_PKG_VERSION")))
-        .timeout(CATALOG_REQUEST_TIMEOUT)
-        .build()
+    crate::shared_http::service_client()
+        .map_err(anyhow::Error::msg)
         .context("Failed to create the development catalog client")
 }
 

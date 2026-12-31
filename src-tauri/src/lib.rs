@@ -8,6 +8,7 @@ mod invitation_status;
 mod models;
 mod operation_progress;
 mod settings;
+mod shared_http;
 
 use std::process::Command;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow};
@@ -94,6 +95,16 @@ async fn refresh_development_access(
         .map_err(|error| {
             models::UiError::from_error("development_invitation", &error).to_json_string()
         })
+}
+
+#[tauri::command]
+async fn refresh_development_access_batch(
+    products: Vec<models::DevelopmentAccessBatchRequestItem>,
+) -> Result<models::DevelopmentAccessBatchResult, String> {
+    let products = products.into_iter().map(|item| (item.product_slug, item.activate)).collect::<Vec<_>>();
+    access::refresh_development_access_batch(&products)
+        .await
+        .map_err(|error| models::UiError::from_error("development_invitation", &error).to_json_string())
 }
 
 #[tauri::command]
@@ -333,6 +344,7 @@ pub fn run() {
             refresh_access,
             activate_development_access,
             refresh_development_access,
+            refresh_development_access_batch,
             reactivate_development_access,
             development_receipt_status,
             development_seat_counts,
