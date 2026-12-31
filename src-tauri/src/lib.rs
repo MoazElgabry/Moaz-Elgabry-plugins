@@ -68,7 +68,7 @@ fn set_device_name(device_name: Option<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn refresh_access(product_slugs: Vec<String>) -> Result<models::AccessState, String> {
+async fn refresh_access(product_slugs: Vec<String>) -> Result<models::RefreshAccessResult, String> {
     access::refresh(&product_slugs)
         .await
         .map_err(|error| models::UiError::from_error("license_access", &error).to_json_string())

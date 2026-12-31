@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 import { classifyInvitationVerificationResponse, invitationRequestAction } from "./invitation-flow.js";
+import { mapBounded } from "./bounded-queue.js";
 import "./styles.css";
 
 const INVITATION_METADATA_KEY = "moaz.pluginManager.invitationMetadata";
@@ -1486,19 +1487,23 @@ async function saveDeviceName() {
     showAlert(parseUiError(error, "Couldn't update the device name."));
     return;
   }
-  if (await refreshLicenseAccess()) {
+  const licenseRefresh = await refreshLicenseAccess();
+  if (licenseRefresh === "complete") {
     renderPlugins();
     logActivity("Connected license refresh completed.");
+  } else if (licenseRefresh === "partial") {
+    logActivity("Device name saved. Some licenses refreshed; check the license refresh details above.");
   } else {
-    logActivity("Device name saved locally. License sync will be retried on the next startup.");
+    logActivity("Device name saved. License refresh was unavailable; try refreshing access again later.");
   }
 }
 
 async function activateDevelopmentReceiptsForCatalog() {
-  const plugins = (state.dashboard?.plugins ?? [])
+  const plugins = [...new Map((state.dashboard?.plugins ?? [])
     .filter((plugin) =>
       plugin.accessMode === "licensed" && ["dev", "private"].includes(plugin.releaseChannel))
-    .filter((plugin) => Boolean(plugin.pluginId));
+    .filter((plugin) => Boolean(plugin.pluginId))
+    .map((plugin) => [plugin.pluginId, plugin])).values()];
   const isCatalogRefresh = state.activeOperation?.kind === "catalog";
   const invitationConnected = Boolean(state.dashboard?.manager?.developmentInvitationConnected);
   const totalChecks = plugins.length * (invitationConnected ? 2 : 1);
@@ -1549,27 +1554,28 @@ async function activateDevelopmentReceiptsForCatalog() {
     reportAccessProgress(null, "No connected invitation");
     return;
   }
-  for (const productSlug of products) {
+  await mapBounded(products, 3, async (productSlug) => {
+    const command = activatedDevelopmentProducts.has(productSlug)
+      ? "refresh_development_access"
+      : "activate_development_access";
+    return invoke(command, { productSlug });
+  }, (productSlug, _index, result) => {
     const plugin = plugins.find((item) => item.pluginId === productSlug);
-    reportAccessProgress(plugin?.displayName, "Refreshing invitation access");
-    try {
-      const command = activatedDevelopmentProducts.has(productSlug)
-        ? "refresh_development_access"
-        : "activate_development_access";
-      const access = await invoke(command, { productSlug });
+    if (result.ok) {
+      const access = result.value;
       activatedDevelopmentProducts.add(productSlug);
       if (plugin) {
         plugin.developmentReceiptStatus = access.status;
         if (access.seats) plugin.developmentSeats = access.seats;
       }
       logActivity(`Development access refreshed for ${productSlug}.`);
-    } catch (error) {
-      const parsed = parseUiError(error, `Development receipt is unavailable for ${productSlug}.`);
+    } else {
+      const parsed = parseUiError(result.error, "Development receipt is unavailable.");
       logActivity(`Development receipt unavailable for ${productSlug}: ${activityErrorSummary(parsed)}`);
     }
     completedChecks += 1;
     reportAccessProgress(plugin?.displayName, "Receipt check complete");
-  }
+  });
   reportAccessProgress(null, "Development access refreshed");
 }
 
@@ -2146,12 +2152,32 @@ async function refreshLicenseAccess() {
     .filter((plugin) => plugin.accessMode === "licensed" && !["dev", "private"].includes(plugin.releaseChannel) && !isSeatPreviewPlugin(plugin))
     .map((plugin) => plugin.pluginId);
   try {
-    state.access = await invoke("refresh_access", { productSlugs: products });
-    return true;
+    const refreshed = await invoke("refresh_access", { productSlugs: products });
+    state.access = refreshed.state;
+    for (const failure of refreshed.failures ?? []) {
+      logActivity(`License ${failure.licenseId}: ${refreshFailureLabel(failure.reason)}.`);
+    }
+    const failures = refreshed.failures ?? [];
+    const durations = refreshed.durations ?? {};
+    const outcome = failures.length ? "partial" : "complete";
+    logActivity(`License refresh ${outcome}: ${durations.totalMs ?? 0} ms total (prepare ${durations.preparationMs ?? 0} ms, requests ${durations.networkWallMs ?? 0} ms, save ${durations.persistMs ?? 0} ms).`);
+    if (failures.length) renderPlugins();
+    return outcome;
   } catch (error) {
     logActivity(`License refresh unavailable: ${parseUiError(error, "License access is unavailable.").summary}`);
-    return false;
+    return "unavailable";
   }
+}
+
+function refreshFailureLabel(reason) {
+  const labels = {
+    stored_key_unavailable: "saved license key unavailable",
+    stored_access_unavailable: "saved access details unavailable",
+    request_rejected: "access service rejected the request",
+    request_unavailable: "access service unavailable",
+    response_could_not_be_verified_or_saved: "response could not be verified or saved"
+  };
+  return labels[reason] ?? "refresh failed";
 }
 
 async function refreshDashboard() {

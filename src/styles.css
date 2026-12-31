@@ -108,6 +108,11 @@ button.primary {
   font-weight: 700;
 }
 
+#refresh-button.primary {
+  background: linear-gradient(135deg, #548ca7 0%, #43768d 100%);
+  box-shadow: 0 10px 24px rgba(55, 91, 108, 0.24);
+}
+
 #app {
   display: grid;
   grid-template-columns: 340px minmax(0, 1fr);

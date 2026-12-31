@@ -14,6 +14,8 @@ use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use futures_util::stream::{self, StreamExt};
+use std::future::Future;
 use machine_uid::get as machine_uid;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -300,33 +302,131 @@ pub async fn activate(key: &str, product_slug: &str) -> Result<AccessOperationRe
     })
 }
 
-pub async fn refresh(_product_slugs: &[String]) -> Result<AccessState> {
+pub async fn refresh(_product_slugs: &[String]) -> Result<crate::models::RefreshAccessResult> {
+    let total_started = std::time::Instant::now();
     let device_id = device_id()?;
     let mut ids = credentials::license_ids()?;
     if credentials::hyogen_license_key()?.is_some() && !ids.iter().any(|id| id == "legacy-hyogen") {
         ids.push("legacy-hyogen".to_string());
     }
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .context("Unable to prepare the access service connection")?;
+    let mut requests = Vec::new();
+    let mut failures = Vec::new();
     for license_id in ids {
         let key = if license_id == "legacy-hyogen" {
-            credentials::hyogen_license_key()?
-                .ok_or_else(|| anyhow!("The stored Hyogen license key is unavailable."))?
+            credentials::hyogen_license_key()
+                .and_then(|key| key.ok_or_else(|| anyhow!("The stored Hyogen license key is unavailable.")))
         } else {
-            credentials::license_key(&license_id)?
-                .ok_or_else(|| anyhow!("The stored license key is unavailable."))?
+            credentials::license_key(&license_id)
+                .and_then(|key| key.ok_or_else(|| anyhow!("The stored license key is unavailable.")))
+        };
+        let key = match key {
+            Ok(key) => key,
+            Err(_) => {
+                failures.push(crate::models::RefreshAccessFailure {
+                    license_id,
+                    reason: "stored_key_unavailable".to_string(),
+                });
+                continue;
+            }
         };
         let product_slug = if license_id == "legacy-hyogen" {
             HYOGEN_PRODUCT_SLUG.to_string()
         } else {
-            let covered_products = stored_product_slugs(&license_id)?;
+            let covered_products = match stored_product_slugs(&license_id) {
+                Ok(products) => products,
+                Err(_) => {
+                    failures.push(crate::models::RefreshAccessFailure {
+                        license_id,
+                        reason: "stored_access_unavailable".to_string(),
+                    });
+                    continue;
+                }
+            };
             let Some(product_slug) = covered_product_for_refresh(&covered_products) else {
                 continue;
             };
             product_slug.to_string()
         };
-        let response = request_access("/access/refresh", &key, &product_slug, Some(3)).await?;
-        let _ = persist_response(&key, &response, &device_id)?;
+        requests.push((license_id, key, product_slug));
     }
-    status()
+    let preparation_ms = total_started.elapsed().as_millis() as u64;
+
+    let network_started = std::time::Instant::now();
+    let mut responses = run_bounded(requests, 3, |(license_id, key, product_slug)| {
+        let client = &client;
+        let device_id = &device_id;
+        async move {
+            let response = request_access_with_client(
+                client,
+                device_id,
+                "/access/refresh",
+                &key,
+                &product_slug,
+                Some(3),
+            )
+            .await;
+            (license_id, key, response)
+        }
+    })
+    .await;
+    let network_wall_ms = network_started.elapsed().as_millis() as u64;
+    responses.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let persist_started = std::time::Instant::now();
+    for (license_id, key, response) in responses {
+        match response {
+            Ok(response) => {
+                if persist_response(&key, &response, &device_id).is_err() {
+                    failures.push(crate::models::RefreshAccessFailure {
+                        license_id,
+                        reason: "response_could_not_be_verified_or_saved".to_string(),
+                    });
+                }
+            }
+            Err(error) => {
+                let reason = if error.to_string().contains("rejected the request") {
+                    "request_rejected"
+                } else {
+                    "request_unavailable"
+                };
+                failures.push(crate::models::RefreshAccessFailure {
+                    license_id,
+                    reason: reason.to_string(),
+                });
+            }
+        }
+    }
+    let persist_ms = persist_started.elapsed().as_millis() as u64;
+    failures.sort_by(|left, right| left.license_id.cmp(&right.license_id));
+    let state = status()?;
+    let total_ms = total_started.elapsed().as_millis() as u64;
+    Ok(crate::models::RefreshAccessResult {
+        state,
+        failures,
+        durations: crate::models::RefreshAccessDurations {
+            preparation_ms,
+            network_wall_ms,
+            persist_ms,
+            total_ms,
+        },
+    })
+}
+
+async fn run_bounded<T, F, Fut>(items: Vec<T>, limit: usize, task: F) -> Vec<Fut::Output>
+where
+    T: Send,
+    F: Fn(T) -> Fut + Sync,
+    Fut: Future + Send,
+    Fut::Output: Send,
+{
+    stream::iter(items.into_iter().map(task))
+        .buffer_unordered(limit)
+        .collect()
+        .await
 }
 
 pub async fn deactivate(license_id: &str, product_slug: &str) -> Result<AccessState> {
@@ -574,12 +674,23 @@ async fn request_access(
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .context("Unable to prepare the access service connection")?;
+    request_access_with_client(&client, &device_id, path, key, product_slug, receipt_version).await
+}
+
+async fn request_access_with_client(
+    client: &Client,
+    device_id: &str,
+    path: &str,
+    key: &str,
+    product_slug: &str,
+    receipt_version: Option<u32>,
+) -> Result<AccessResponse> {
     let response = client
         .post(format!("{ACCESS_API_BASE}{path}"))
         .json(&AccessRequest {
             include_seat_counts: true,
             key,
-            device_id: &device_id,
+            device_id,
             product_slug,
             device_name: crate::settings::effective_device_name(),
             receipt_version,
@@ -1322,6 +1433,52 @@ fn atomic_replace(temp_path: &Path, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paid_refresh_batch_is_bounded_and_keeps_partial_results() {
+        futures_executor::block_on(async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+
+            let active = Arc::new(AtomicUsize::new(0));
+            let maximum = Arc::new(AtomicUsize::new(0));
+            let results = run_bounded((0..8).collect(), 3, {
+                let active = active.clone();
+                let maximum = maximum.clone();
+                move |value| {
+                    let active = active.clone();
+                    let maximum = maximum.clone();
+                    async move {
+                        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(current, Ordering::SeqCst);
+                        let mut yielded = false;
+                        futures_util::future::poll_fn(|context| {
+                            if yielded {
+                                std::task::Poll::Ready(())
+                            } else {
+                                yielded = true;
+                                context.waker().wake_by_ref();
+                                std::task::Poll::Pending
+                            }
+                        })
+                        .await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        if value == 4 {
+                            Err("request unavailable")
+                        } else {
+                            Ok(value)
+                        }
+                    }
+                }
+            })
+            .await;
+
+            assert_eq!(maximum.load(Ordering::SeqCst), 3);
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 7);
+            assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        });
+    }
+
     #[test]
     fn product_slugs_are_lowercase_and_path_safe() {
         assert!(valid_product_slug("hyogen").is_ok());

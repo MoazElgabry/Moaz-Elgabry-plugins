@@ -34,6 +34,30 @@ pub struct AccessState {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RefreshAccessResult {
+    pub state: AccessState,
+    pub failures: Vec<RefreshAccessFailure>,
+    pub durations: RefreshAccessDurations,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshAccessDurations {
+    pub preparation_ms: u64,
+    pub network_wall_ms: u64,
+    pub persist_ms: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshAccessFailure {
+    pub license_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccessProductStatus {
     pub product_slug: String,
     pub status: String,

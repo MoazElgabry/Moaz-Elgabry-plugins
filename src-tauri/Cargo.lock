@@ -2381,6 +2381,8 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "fs_extra",
+ "futures-executor",
+ "futures-util",
  "hex",
  "keyring",
  "machine-uid",
