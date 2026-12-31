@@ -1,0 +1,75 @@
+{
+  "pluginId": "lensdiff",
+  "displayName": "LensDiff",
+  "iconUrl": "https://moazelgabry.github.io/Moaz-Elgabry-plugins/plugin-icons/lensdiff.png",
+  "version": "0.3.0",
+  "releaseDate": "2026-12-31T02:45:46Z",
+  "releaseNotesUrl": "https://github.com/MoazElgabry/LensDiff/releases/tag/0.3.0",
+  "releaseHighlights": "Note : UNTESTED ON MAC\n\nLensDiff is an OFX plugin for physically inspired diffraction, phase, spectral, and finishing controls.\n\n-Physically inspired lens diffraction rendering for highlight spread, streaks, and structured bloom\n-Aperture controls for shape, blade count, roundness, rotation, obstruction, vanes, and custom apertures\n-Phase controls for defocus, astigmatism, coma, spherical, and higher-order aberrations\n-Field variation controls so the effect can change across the image area\n-Spectrum controls for monochromatic or chromatic diffraction behavior\n-Finishing controls for final look adjustment\n-Built-in presets for common starting points\n-Resolution-aware",
+  "platforms": [
+    {
+      "platform": "windows",
+      "arch": "x86_64",
+      "downloadUrl": "https://github.com/MoazElgabry/LensDiff/releases/download/0.3.0/LensDiff_v0.3.0_windows_x86_64_portable.zip",
+      "sha256": "8f4b7c5fe974b3b706e007b56ff8087a5d6ac021089e7533674b4299efd17228",
+      "packageType": "zip",
+      "bundleName": "LensDiff.ofx.bundle",
+      "bundleIdentifier": "com.moazelgabry.LensDiff",
+      "installPath": "C:\\Program Files\\Common Files\\OFX\\Plugins",
+      "minManagerVersion": "0.1.0",
+      "hostProcesses": [
+        "Resolve",
+        "DaVinci Resolve",
+        "Fusion",
+        "Fusion Studio",
+        "Nuke",
+        "NukeX",
+        "NukeStudio",
+        "Hiero"
+      ]
+    },
+    {
+      "platform": "macos",
+      "arch": "universal",
+      "downloadUrl": "https://github.com/MoazElgabry/LensDiff/releases/download/0.3.0/LensDiff_v0.3.0_macOS_universal_portable.zip",
+      "sha256": "23c1a7af239fa890e55eed3f5e9ff2fd27ae23e9833b8c7968171e97014890a0",
+      "packageType": "zip",
+      "bundleName": "LensDiff.ofx.bundle",
+      "bundleIdentifier": "com.moazelgabry.LensDiff",
+      "installPath": "/Library/OFX/Plugins",
+      "minManagerVersion": "0.1.0",
+      "hostProcesses": [
+        "Resolve",
+        "DaVinci Resolve",
+        "Fusion",
+        "Fusion Studio",
+        "Nuke",
+        "NukeX",
+        "NukeStudio",
+        "Hiero"
+      ]
+    },
+    {
+      "platform": "linux",
+      "arch": "x86_64",
+      "downloadUrl": "https://github.com/MoazElgabry/LensDiff/releases/download/0.3.0/LensDiff_v0.3.0_linux_x86_64_cuda_cpu_portable.tar.gz",
+      "sha256": "2d4c603c0e98cd8486d76cc28e61fbb040be5f40146148579dc8d49a7d78269b",
+      "packageType": "tar.gz",
+      "bundleName": "LensDiff.ofx.bundle",
+      "bundleIdentifier": "com.moazelgabry.LensDiff",
+      "installPath": "/usr/OFX/Plugins",
+      "minManagerVersion": "0.1.0",
+      "hostProcesses": [
+        "Resolve",
+        "DaVinci Resolve",
+        "Fusion",
+        "Fusion Studio",
+        "Nuke",
+        "NukeX",
+        "NukeStudio",
+        "Hiero"
+      ]
+    }
+  ],
+  "availableVersions": []
+}
